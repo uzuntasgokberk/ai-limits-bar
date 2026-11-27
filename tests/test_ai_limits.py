@@ -27,6 +27,7 @@ import os
 import pwd
 import re
 import select
+import shutil
 import stat
 import struct
 import subprocess
@@ -71,7 +72,8 @@ def provider_guard(where):
 # and the guard is back when their patch ends). common's own functions stay real: the loopback tests use them.
 GUARDED_CALLS = [(claude, "run"), (claude, "https_json"), (codex, "find_tool"), (copilot, "run"),
                  (copilot, "find_tool"), (foundry, "run"), (foundry, "find_tool"), (gemini, "https_json"),
-                 (gemini, "localhost_json"), (panel, "run"),  # panel.run: a real window
+                 (gemini, "localhost_json"), (gemini, "run"), (gemini, "find_tool"),  # gemini: agy
+                 (panel, "run"),  # panel.run: a real window
                  (ring, "run")]  # ring.run: osascript drawing the menu bar strip
 _GUARD_HOME = tempfile.TemporaryDirectory()
 
@@ -1793,6 +1795,195 @@ class GeminiQuotaSummary(unittest.TestCase):
         self.assertIn("--Gemini · All models (not available) | checked=true", menu_lines(text))
 
 
+def agy_usage(groups=None, **top):
+    """`agy -p "/usage" --output-format json` as observed with agy 1.5.18 (Nov 2026): the same keys, value types and
+    order; a window that has not started had remaining_fraction 1 and reset_time 1970-01-01T00:00:00Z. The fractions
+    are of the observed kind; texts and times are made up."""
+    def bucket(bucket_id, name, window, fraction, reset):
+        return {"id": bucket_id, "name": name, "description": "Example bucket description.", "window": window,
+                "remaining_fraction": fraction, "reset_time": reset}
+    if groups is None:
+        groups = [
+            {"name": "Gemini Models", "description": "Example group description.", "buckets": [
+                bucket("gemini-weekly", "Weekly Limit Remaining", "weekly", 0.9378467798233032, "2031-05-30T08:00:00Z"),
+                bucket("gemini-5h", "Five Hour Limit Remaining", "5h", 0.7979056239128113, "2031-05-26T13:00:00Z")]},
+            {"name": "Claude and GPT models", "description": "Example group description.", "buckets": [
+                bucket("3p-weekly", "Weekly Limit Remaining", "weekly", 0.9783058166503906, "2031-05-30T09:30:00Z"),
+                {"id": "3p-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 1,
+                 "reset_time": "1970-01-01T00:00:00Z"}]}]
+    d = {"conversation_id": "", "status": "SUCCESS", "response": "Gemini Models\tWeekly Limit Remaining\t94%\n",
+         "duration_seconds": 0, "num_turns": 0,
+         "usage": {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "cache_read_tokens": 0,
+                   "total_tokens": 0},
+         "command": {"name": "usage", "data": {"description": "Example description.", "groups": groups}}}
+    d.update(top)
+    return d
+
+
+class GeminiAgy(unittest.TestCase):
+    """The second Gemini source: `agy -p "/usage" --output-format json`, used when Antigravity's local server is not
+    running or does not answer. No test runs agy: gemini.run and gemini.find_tool are guarded and faked here."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cache = os.path.join(self.tmp.name, "cache")
+        self.agy = os.path.join(self.tmp.name, "bin", "agy")
+        os.makedirs(os.path.dirname(self.agy))
+        with open(self.agy, "w") as f:
+            f.write("not run")
+        self.calls = []
+
+    def fake_run(self, version="1.5.18\n", answer=None, code=0):
+        def run(argv, timeout, cwd=None):
+            self.calls.append((list(argv), timeout, cwd))
+            if argv[1:] == ["--version"]:
+                return 0, version, ""
+            return code, json.dumps(agy_usage() if answer is None else answer), ""
+        return run
+
+    def read(self, settings=None, **fake):
+        with mock.patch.object(gemini, "find_tool", lambda name: self.agy if name == "agy" else None), \
+                mock.patch.object(gemini, "run", self.fake_run(**fake)), \
+                mock.patch.object(gemini, "_gemini_cli", return_value=None):
+            return gemini.read(dict({"cache_dir": self.cache}, **(settings or {})))
+
+    def test_rows_and_labels_match_the_local_summary(self):
+        r = render.normalize(self.read())
+        self.assertEqual([x["label"] for x in r["rows"]], SUMMARY_LABELS)
+        self.assertEqual([round(x["percent"], 1) for x in r["rows"]], [20.2, 6.2, 0.0, 2.2])
+        self.assertEqual([(x["group"], x["window"]) for x in r["rows"]],
+                         [("gemini", "5h"), ("gemini", "weekly"), ("3p", "5h"), ("3p", "weekly")])
+        self.assertEqual(r["details"], ["Source: Antigravity CLI (agy)"])
+
+    def test_a_window_not_started_has_no_reset_time(self):
+        r = render.normalize(self.read())
+        resets = {x["label"]: x["resets"] for x in r["rows"]}
+        self.assertIsNone(resets["Claude GPT 5-hour"])  # 1970-01-01T00:00:00Z, not "reset time passed"
+        self.assertEqual(resets["Gemini 5-hour"], common.to_epoch("2031-05-26T13:00:00Z"))
+
+    def test_exact_command_no_input_and_a_private_empty_working_folder(self):
+        self.read()
+        (version, t1, cwd1), (usage, t2, cwd2) = self.calls
+        self.assertEqual(version, [self.agy, "--version"])
+        self.assertIsNone(cwd1)
+        self.assertEqual(usage, [self.agy, "-p", "/usage", "--output-format", "json", "--mode", "plan", "--sandbox",
+                                 "--print-timeout", "8s", "--log-file", os.devnull])
+        self.assertNotIn("--dangerously-skip-permissions", usage)
+        self.assertEqual((t1, t2), (gemini.AGY_VERSION_TIMEOUT, gemini.AGY_TIMEOUT))
+        self.assertEqual(cwd2, os.path.join(self.cache, gemini.AGY_WORKSPACE))
+        self.assertEqual(os.listdir(cwd2), [])
+        self.assertEqual(stat.S_IMODE(os.lstat(cwd2).st_mode), 0o700)
+
+    def test_common_run_gives_no_input(self):
+        with mock.patch.object(common.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, "", "")
+            common.run(["/bin/true"], 5, cwd="/tmp")
+        kwargs = run.call_args.kwargs
+        self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
+        self.assertEqual((kwargs["cwd"], kwargs["env"]), ("/tmp", common.ENV))
+
+    def test_an_older_or_unknown_agy_is_never_asked(self):
+        for version in ("1.5.17\n", "1.4.99\n", "0.9.0\n", "agy 1.5.18\n", "", "1.5\n", "x" * 100):
+            self.calls = []
+            with self.subTest(version=version), self.assertRaises(common.NotConfigured):
+                self.read(version=version)
+            self.assertEqual([c[0][1:] for c in self.calls], [["--version"]])  # only the version was asked
+        for version in ("1.5.18", "1.5.19\n", "1.6.0\n", "2.0.0\n"):
+            self.calls = []
+            self.assertEqual(len(self.read(version=version)["rows"]), 4)
+
+    def test_a_model_turn_turns_agy_off_until_the_binary_changes(self):
+        turn = agy_usage(num_turns=1, command=None, response="Here is your usage ...")
+        for answer in (turn, agy_usage(usage={"input_tokens": 12, "output_tokens": 0}), agy_usage(command=None),
+                       agy_usage(command={"name": "something-else", "data": {}})):
+            shutil.rmtree(self.cache, ignore_errors=True)
+            with self.subTest(answer=answer), self.assertRaises(common.NotConfigured):
+                self.read(answer=answer)
+            self.assertTrue(os.path.exists(os.path.join(self.cache, gemini.AGY_OFF_FILE)))
+            self.calls = []
+            with self.assertRaises(common.NotConfigured):
+                self.read()  # a good answer would be there now, but agy is not run again
+            self.assertEqual(self.calls, [])
+        with open(self.agy, "a") as f:
+            f.write(" changed")  # an updated agy (other size) is tried again
+        self.assertEqual(len(self.read()["rows"]), 4)
+
+    def test_answers_that_are_not_the_commands_own_give_no_rows(self):
+        for answer in (agy_usage(status="ERROR"), agy_usage(num_turns=None), {"status": "SUCCESS"}, [], "text",
+                       agy_usage(groups=[]), agy_usage(groups="x"), agy_usage(groups=[{"name": "G", "buckets": 7}])):
+            shutil.rmtree(self.cache, ignore_errors=True)
+            with self.subTest(answer=answer), self.assertRaises(common.NotConfigured):
+                self.read(answer=answer)
+        shutil.rmtree(self.cache, ignore_errors=True)
+        self.calls = []
+        with self.assertRaises(common.NotConfigured):
+            self.read(code=1)  # a failed run, even with a good-looking answer
+        self.assertEqual(len(self.calls), 2)
+
+    def test_text_that_is_not_json_or_too_long_is_ignored(self):
+        for out in ("not json", "{" * 100000, json.dumps(agy_usage()) + " " * gemini.AGY_MAX_OUTPUT):
+            def run(argv, timeout, cwd=None, out=out):
+                return 0, "1.5.18" if argv[1:] == ["--version"] else out, ""
+            with self.subTest(out=out[:20]), \
+                    mock.patch.object(gemini, "find_tool", lambda name: self.agy), \
+                    mock.patch.object(gemini, "run", run), \
+                    mock.patch.object(gemini, "_gemini_cli", return_value=None), \
+                    self.assertRaises(common.NotConfigured):
+                gemini.read({"cache_dir": self.cache})
+
+    def test_turned_off_in_settings_or_without_a_cache_folder(self):
+        with self.assertRaises(common.NotConfigured):
+            self.read({"agy": False})
+        with mock.patch.object(gemini, "_gemini_cli", return_value=None), self.assertRaises(common.NotConfigured):
+            gemini.read({})  # no cache folder: no working folder for agy, so agy is not looked for
+        self.assertEqual(self.calls, [])
+
+    def test_the_local_server_comes_first_and_agy_follows_when_it_fails(self):
+        with mock.patch.object(gemini, "hub", return_value=(1234, "demo-csrf-token")), \
+                mock.patch.object(gemini, "localhost_json",
+                                  lambda port, path, *a, **k: gemini_summary() if path == gemini.SUMMARY_PATH
+                                  else gemini_status()):
+            r = self.read()
+        self.assertEqual(r["details"], ["Plan: Example Plan", "Source: Antigravity"])
+        self.assertEqual(self.calls, [])
+
+        def fail(*args, **kwargs):
+            raise ConnectionRefusedError("no server")
+
+        with mock.patch.object(gemini, "hub", return_value=(1234, "demo-csrf-token")), \
+                mock.patch.object(gemini, "localhost_json", fail):
+            r = self.read()
+        self.assertEqual(r["details"], ["Source: Antigravity CLI (agy)"])
+
+    def test_agy_is_skipped_when_it_could_not_finish_in_time(self):
+        with self.assertRaises(common.NotConfigured):
+            self.read({"timeout_seconds": 10})  # 9.5 s left: less than the version check plus the /usage run
+        self.assertEqual(self.calls, [])
+        self.assertEqual(len(self.read({"timeout_seconds": 15})["rows"]), 4)
+
+    def test_local_requests_stay_within_the_providers_time(self):
+        seen = []
+
+        def slow(port, path, headers, body, timeout=8):
+            seen.append(timeout)
+            raise TimeoutError("slow")
+
+        with mock.patch.object(gemini, "hub", return_value=(1234, "demo-csrf-token")), \
+                mock.patch.object(gemini, "localhost_json", slow), \
+                mock.patch.object(gemini.time, "monotonic", side_effect=[100.0, 100.0, 105.0, 105.0, 105.0, 105.0]):
+            with self.assertRaisesRegex(common.Unavailable, "Antigravity did not answer"):
+                self.read({"timeout_seconds": 8})
+        self.assertEqual(seen, [5, 2.5])  # the summary's 5 s, then only what is left of 7.5 s for GetUserStatus
+
+    def test_a_symlinked_working_folder_is_refused(self):
+        os.makedirs(self.cache)
+        os.symlink(self.tmp.name, os.path.join(self.cache, gemini.AGY_WORKSPACE))
+        with self.assertRaises(common.NotConfigured):
+            self.read()
+        self.assertEqual([c[0][1:] for c in self.calls], [["--version"]])
+
+
 class WindowFields(unittest.TestCase):
     """The machine-readable `window` and `group` of a row: set where the provider says which window a row is."""
 
@@ -3361,6 +3552,8 @@ class ProviderGuard(unittest.TestCase):
                 provider.read(settings)
         with self.assertRaises(common.NotConfigured):
             gemini.read({})  # no hub file and no Gemini CLI sign-in in the empty guard folder: nothing real is read
+        with tempfile.TemporaryDirectory() as d, self.assertRaisesRegex(RealProviderRead, "gemini.find_tool"):
+            gemini.read({"cache_dir": d})  # with a cache folder, as main passes one, agy is looked for: guarded
         self.assertTrue(gemini.HUB.startswith(_GUARD_HOME.name))
         self.assertTrue(codex.SESSIONS.startswith(_GUARD_HOME.name))
         m = load_main()

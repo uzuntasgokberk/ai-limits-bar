@@ -100,9 +100,11 @@ def find_tool(name):
     return None
 
 
-def run(argv, timeout):
-    """Run a command without a shell; returns (exit code, stdout, stderr)."""
-    p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=ENV)
+def run(argv, timeout, cwd=None):
+    """Run a command without a shell, with ENV, no input (stdin is /dev/null) and, if given, `cwd` as its working
+    folder; returns (exit code, stdout, stderr)."""
+    p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=ENV, cwd=cwd,
+                       stdin=subprocess.DEVNULL)
     return p.returncode, p.stdout, p.stderr
 
 

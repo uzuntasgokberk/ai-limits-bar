@@ -9,8 +9,20 @@ numbers from Google itself):
 - `GetUserStatus`: the plan line; and, when the summary is missing, fails or has no usable value (an older
   Antigravity, an account without it), each model's `quotaInfo` as before: models sharing one pool are one line.
 Each request has its own try, so a failed summary never costs the per-model rows.
-When Antigravity is not running (or neither request gives rows), the Gemini CLI fallback is tried, then the
-last values are shown with a note.
+When Antigravity is not running (or neither request gives rows), the `agy` CLI is asked next, then the Gemini CLI
+fallback, then the last values are shown with a note.
+
+Second source: Antigravity's CLI, `agy -p "/usage" --output-format json` (AGY_ARGS, a fixed argument list). agy
+signs in to Google with its own session, so this works while the Antigravity app is closed, like Codex's
+app-server. `/usage` is one of the read-only slash commands agy answers itself in print mode: no model turn, no
+tokens; agy reloads the quota from Google for it. Its JSON `command.data` has the same groups and buckets as the
+local summary (other field names), so the rows and labels are the same. Because an agy that did not know this
+answer would send "/usage" to a model as a prompt, it is run only when `agy --version` is at least
+AGY_MIN_VERSION, the answer is used only when it is plainly the command's own (SUCCESS, command `usage`, no
+turn, no tokens), and an answer that shows a model turn turns this source off until the agy binary changes
+(AGY_OFF_FILE). It runs with ENV, no input, an empty private working folder (agy treats it as its workspace),
+plan mode, its sandbox, its own 8-second limit and its log sent to /dev/null. `"agy": false` in the Gemini
+entry of config.json turns this source off.
 
 Fallback: Gemini CLI (`~/.gemini/oauth_creds.json`, Code Assist quota endpoint), only while its saved token
 is still valid. The token is never refreshed; an expired one is silently skipped.
@@ -24,8 +36,8 @@ import stat
 import time
 import unicodedata
 
-from ai_limits.common import (NotConfigured, SessionExpired, Unavailable, https_json, loads, localhost_json, result,
-                              row, to_epoch)
+from ai_limits.common import (NotConfigured, SessionExpired, Unavailable, find_tool, https_json, loads, localhost_json,
+                              read_json, result, row, run, to_epoch, write_private_json)
 
 ANTIGRAVITY_DIR = os.path.expanduser("~/.gemini/antigravity")
 HUB = os.path.join(ANTIGRAVITY_DIR, "daemon", "hub_*.json")
@@ -42,6 +54,17 @@ KIND = re.compile(r"[a-z0-9][a-z0-9_-]{0,15}")  # a row's `group` / `window` (re
 # A real answer has 2 groups with 2 buckets each, but it is external text of up to 1 MB: only this much is looked at.
 MAX_GROUPS = 12  # the first groups (render.normalize keeps 12 rows)
 MAX_BUCKETS = 8  # the first buckets of each group
+# The agy source (see the module docstring). Never --dangerously-skip-permissions, never a prompt of our own.
+AGY_ARGS = ("-p", "/usage", "--output-format", "json", "--mode", "plan", "--sandbox", "--print-timeout", "8s",
+            "--log-file", os.devnull)
+AGY_MIN_VERSION = (1, 5, 18)  # the build seen answering `-p "/usage"` itself (Nov 2026); older ones are not run
+AGY_VERSION = re.compile(r"(\d{1,4})\.(\d{1,4})\.(\d{1,6})")  # `agy --version` prints e.g. "1.5.18"
+AGY_VERSION_TIMEOUT = 3  # seconds
+AGY_TIMEOUT = 10  # seconds for the /usage run (it took about 3.5 s; agy stops itself after 8)
+AGY_WORKSPACE = "agy-workspace"  # in the cache folder: the empty 0700 working folder of the agy run
+AGY_OFF_FILE = "gemini-agy-off.json"  # in the cache folder: agy is not run again while its binary is unchanged
+AGY_MAX_OUTPUT = 1_000_000  # characters
+DEFAULT_BUDGET = 15  # seconds: main's default provider timeout, when settings give none
 TEXT_MAX = 200  # the first characters of a displayName, bucketId, window or resetTime (labels take 30, KIND 16)
 CODE_ASSIST = "https://cloudcode-pa.googleapis.com/v1internal"
 CLI_CREDENTIALS = os.path.expanduser("~/.gemini/oauth_creds.json")
@@ -92,9 +115,9 @@ def _post(port, csrf, path, body, timeout=8):
                           timeout=timeout)
 
 
-def _status(port, csrf):
+def _status(port, csrf, deadline=None):
     """GetUserStatus -> its `userStatus` ({} if missing). Raises when the request fails."""
-    d = _post(port, csrf, STATUS_PATH, {"metadata": META})
+    d = _post(port, csrf, STATUS_PATH, {"metadata": META}, timeout=_within(deadline, 8))
     return d.get("userStatus") if isinstance(d.get("userStatus"), dict) else {}
 
 
@@ -220,29 +243,143 @@ def summary_rows(d):
             if fraction is None or bucket.get("disabled") is True:
                 details.append(f"{label}: no value reported")
                 continue
-            rows.append(row(_unique(label, used), percent=max(0.0, min(100.0, (1 - fraction) * 100)),
-                            resets=to_epoch(_reset(bucket.get("resetTime"))),
+            resets = to_epoch(_reset(bucket.get("resetTime")))
+            if resets is not None and resets <= 0:
+                resets = None  # agy sends 1970-01-01T00:00:00Z for a window that has not started
+            rows.append(row(_unique(label, used), percent=max(0.0, min(100.0, (1 - fraction) * 100)), resets=resets,
                             window=window if KIND.fullmatch(window) else None,
                             group=key if KIND.fullmatch(key) else None))
     return (rows, details) if rows else None
 
 
-def antigravity(port, csrf):
+def _within(deadline, seconds):
+    """`seconds`, or less when the provider's deadline (time.monotonic) comes first; TimeoutError when it has come."""
+    if deadline is None:
+        return seconds
+    left = deadline - time.monotonic()
+    if left < 0.5:
+        raise TimeoutError("no time left")
+    return min(seconds, left)
+
+
+def antigravity(port, csrf, deadline=None):
     """-> (rows, details). The quota summary's rows when it has any (GetUserStatus then adds only the plan line);
     otherwise GetUserStatus's per-model rows, exactly as before. Raises only when GetUserStatus is needed for the
-    rows and fails, so read() can try the Gemini CLI."""
+    rows and fails, so read() can try agy and the Gemini CLI. No request outlasts `deadline`."""
     try:
-        summary = summary_rows(_post(port, csrf, SUMMARY_PATH, {}, timeout=SUMMARY_TIMEOUT))
+        summary = summary_rows(_post(port, csrf, SUMMARY_PATH, {}, timeout=_within(deadline, SUMMARY_TIMEOUT)))
     except Exception:
         summary = None  # older Antigravity, account without a summary, unreadable answer: per-model rows below
     if summary is None:
-        return model_rows(_status(port, csrf))
+        return model_rows(_status(port, csrf, deadline))
     rows, details = summary
     try:
-        details = details + _plan(_status(port, csrf))
+        details = details + _plan(_status(port, csrf, deadline))
     except Exception:
         pass  # the plan line is optional; the summary's rows stay
     return rows, details
+
+
+def agy_summary(d):
+    """`agy -p "/usage" --output-format json` -> the local quota summary's shape (for summary_rows), or None unless
+    it is plainly the slash command's own answer: status SUCCESS, command `usage`, no turn and no tokens.
+    Shape (observed Nov 2026, agy 1.5.18): {status, num_turns: 0, usage: {..._tokens: 0}, command: {name: "usage",
+    data: {groups: [{name, description, buckets: [{id, name, description?, window, remaining_fraction,
+    reset_time}]}]}}}; a window that has not started has remaining_fraction 1 and reset_time 1970-01-01T00:00:00Z."""
+    if not isinstance(d, dict) or d.get("status") != "SUCCESS" or _agy_ran_a_turn(d) or d.get("num_turns") != 0:
+        return None
+    command = d.get("command")
+    if not isinstance(command, dict) or command.get("name") != "usage" or not isinstance(command.get("data"), dict):
+        return None
+    groups = command["data"].get("groups")
+    out = []
+    for g in groups[:MAX_GROUPS] if isinstance(groups, list) else ():
+        if not isinstance(g, dict):
+            continue
+        buckets = g.get("buckets")
+        out.append({"displayName": g.get("name"), "buckets": [
+            {"bucketId": b.get("id"), "displayName": b.get("name"), "window": b.get("window"),
+             "remainingFraction": b.get("remaining_fraction"), "resetTime": b.get("reset_time"),
+             "disabled": b.get("disabled")}
+            for b in (buckets[:MAX_BUCKETS] if isinstance(buckets, list) else ()) if isinstance(b, dict)]})
+    return {"response": {"groups": out}}
+
+
+def _agy_ran_a_turn(d):
+    """True when an agy answer shows a model turn: a positive num_turns or token count, or a reply that is not the
+    `usage` command's. Such an answer means this agy sent "/usage" to a model."""
+    if not isinstance(d, dict):
+        return False
+    turns = d.get("num_turns")
+    usage = d.get("usage") if isinstance(d.get("usage"), dict) else {}
+    counts = [turns, *usage.values()]
+    if any(isinstance(n, (int, float)) and not isinstance(n, bool) and n > 0 for n in counts):
+        return True
+    command = d.get("command")
+    return not (isinstance(command, dict) and command.get("name") == "usage")
+
+
+def _agy_identity(path):
+    st = os.stat(path)
+    return [st.st_ino, st.st_size, st.st_mtime_ns]
+
+
+def _agy_workspace(cache):
+    """The empty private working folder for the agy run, created if needed; OSError for a symlink or a folder that
+    is not this user's own."""
+    path = os.path.join(cache, AGY_WORKSPACE)
+    if os.path.islink(cache):
+        raise OSError("cache folder is a symlink")
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise OSError("agy workspace is not a private folder")
+    os.chmod(path, 0o700, follow_symlinks=False)
+    return path
+
+
+def _agy(settings, deadline):
+    """-> (rows, details) from `agy -p "/usage"`, or None (turned off, no cache folder, agy missing or too old, not
+    enough time left, an answer that is not the command's own). See the module docstring for the safeguards."""
+    cache = settings.get("cache_dir")
+    if settings.get("agy") is False or not isinstance(cache, str) or not cache:
+        return None
+    path = find_tool("agy")
+    if not path:
+        return None
+    identity = _agy_identity(path)
+    off = read_json(os.path.join(cache, AGY_OFF_FILE))
+    if isinstance(off, dict) and off.get("binary") == identity:
+        return None  # this agy once answered with a model turn
+    if deadline - time.monotonic() < AGY_VERSION_TIMEOUT + AGY_TIMEOUT + 1:
+        return None  # it would be stopped before its own 8-second limit
+    code, out, _ = run([path, "--version"], AGY_VERSION_TIMEOUT)
+    version = AGY_VERSION.fullmatch(out[:40].strip()) if code == 0 and isinstance(out, str) else None
+    if not version or tuple(int(x) for x in version.groups()) < AGY_MIN_VERSION:
+        return None
+    left = deadline - time.monotonic()
+    if left < AGY_TIMEOUT:
+        return None
+    code, out, _ = run([path, *AGY_ARGS], AGY_TIMEOUT, cwd=_agy_workspace(cache))
+    if not isinstance(out, str) or len(out) > AGY_MAX_OUTPUT:
+        return None
+    try:
+        d = loads(out)
+    except ValueError:
+        return None
+    if _agy_ran_a_turn(d):
+        write_private_json(cache, AGY_OFF_FILE, {"binary": identity, "time": time.time()})
+        return None
+    summary = agy_summary(d) if code == 0 else None
+    return summary_rows(summary) if summary else None
+
+
+def _budget(settings):
+    """Seconds this read may take: the provider's timeout_seconds (1-120, default 15) less half a second."""
+    t = settings.get("timeout_seconds")
+    if isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t):
+        t = DEFAULT_BUDGET
+    return min(max(float(t), 1.0), 120.0) - 0.5
 
 
 def _gemini_cli():
@@ -283,14 +420,22 @@ def quota_rows(quota):
 
 
 def read(settings):
+    deadline = time.monotonic() + _budget(settings)
     server = hub()
     if server:
         try:
-            rows, details = antigravity(*server)
+            rows, details = antigravity(*server, deadline=deadline)
         except Exception:
-            rows = None  # the server did not answer usefully: try the Gemini CLI instead
+            rows = None  # the server did not answer usefully: try agy and the Gemini CLI instead
         if rows:
             return result("GEMINI", rows=rows[:8], details=details + ["Source: Antigravity"])
+    try:
+        answer = _agy(settings, deadline)
+    except Exception:
+        answer = None  # agy failed, timed out or gave text that is not its JSON: try the Gemini CLI
+    if answer:
+        rows, details = answer
+        return result("GEMINI", rows=rows[:8], details=details + ["Source: Antigravity CLI (agy)"])
     try:
         rows = _gemini_cli()
     except SessionExpired:
