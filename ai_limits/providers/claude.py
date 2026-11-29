@@ -1,20 +1,36 @@
-"""Claude (Pro/Max subscription): 5-hour, weekly and model-specific weekly limits (e.g. Weekly Opus).
+"""Claude (Pro/Max subscription): 5-hour, weekly and model-specific weekly limits (e.g. Weekly Fable).
 
-Source: the endpoint behind Claude Code's `/usage` screen, `GET /api/oauth/usage`. The OAuth access token is
-read from Claude Code's Keychain item ("Claude Code-credentials") and only travels in the request header. It is
-NEVER refreshed: a second client refreshing could sign Claude Code out. Claude Code refreshes it itself
-whenever it runs.
+Source: Claude Code itself, like Codex's app-server. A short-lived `claude` (CLAUDE_ARGS: print mode with
+stream-json input and output, safe mode, no saved session) gets one control request, REQUEST: `get_usage` with
+`skip_behaviors`, Claude Code's structured /usage data, which it describes as being for callers such as a usage
+meter. It is stopped once it answers. Claude Code reads its own sign-in, renews it when needed and asks Anthropic
+itself; this tool never sees a credential. The answer's `rate_limits` is the answer of the endpoint behind Claude
+Code's /usage screen, with the fields parsed here (`limits`, `seven_day_breakdown`, `weekly_scoped_shares` ...).
 
-Fallback when the token is expired: today's token counts from `~/.claude/stats-cache.json` (no percentages).
+Safeguards: REQUEST is the only thing ever written to Claude Code, and no message is ever sent, so no model turn
+can run and no tokens are used. Safe mode loads none of the user's hooks, plugins, MCP servers or CLAUDE.md. It
+runs with ENV, without stderr, in an empty private folder in the cache folder (WORKSPACE), within the provider's
+time and with capped output. A Claude Code that does not know the request answers with an error and the read fails.
 """
+import json
 import os
+import select
 import time
-from datetime import date
+from subprocess import DEVNULL, PIPE, Popen, TimeoutExpired
 
-from ai_limits.common import (SECURITY, NotConfigured, SessionExpired, https_json, loads, result, row, run, shape,
-                              shape_key, short_number, to_epoch)
+from ai_limits.common import (ENV, NotConfigured, find_tool, loads, private_dir, provider_budget, result, row, shape,
+                              shape_key, to_epoch)
 
-URL = "https://api.anthropic.com/api/oauth/usage"
+CLAUDE_ARGS = ("-p", "--safe-mode", "--no-session-persistence", "--input-format", "stream-json",
+               "--output-format", "stream-json", "--verbose")
+REQUEST_ID = "ai-limits-bar-usage"
+REQUEST = (json.dumps({"type": "control_request", "request_id": REQUEST_ID,
+                       "request": {"subtype": "get_usage", "skip_behaviors": True}}) + "\n").encode()
+TIMEOUT = 12  # seconds at most; Claude Code answered in 0.7 s, 1.5 s with its start and exit (Nov 2026)
+EXIT_WAIT = 3  # seconds for Claude Code to exit by itself once its input is closed; then it is killed
+WORKSPACE = "claude-workspace"  # in the cache folder: the empty 0700 working folder of the claude run
+MAX_LINE = 2_000_000   # one message from claude
+MAX_TOTAL = 5_000_000  # everything claude may print during one exchange
 KIND = {"session": "5-hour", "weekly_all": "Weekly"}
 LEGACY = {"five_hour": "5-hour", "seven_day": "Weekly", "seven_day_opus": "Weekly Opus",
           "seven_day_sonnet": "Weekly Sonnet", "seven_day_fable": "Weekly Fable"}
@@ -22,19 +38,86 @@ LEGACY = {"five_hour": "5-hour", "seven_day": "Weekly", "seven_day_opus": "Weekl
 WINDOW = {"session": "5h", "weekly_all": "weekly", "five_hour": "5h", "seven_day": "weekly"}
 
 
-def _token():
-    code, out, _ = run([SECURITY, "find-generic-password", "-s", "Claude Code-credentials", "-w"], timeout=5)
-    if code == 44:  # item not found: Claude Code is not signed in on this Mac
-        raise NotConfigured("no Claude Code credentials")
-    if code != 0:
-        raise RuntimeError("Keychain item could not be read")
-    entry = (loads(out) or {}).get("claudeAiOauth") or {}
-    token, expires = entry.get("accessToken"), entry.get("expiresAt")
-    if not token:
-        raise NotConfigured("no token")
-    if expires and float(expires) / 1000 < time.time():
-        raise SessionExpired("expired")
-    return token
+def _left(deadline):
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise RuntimeError("claude did not answer in time")
+    return left
+
+
+def _answer(d):
+    """The get_usage answer if `d` is the control response to REQUEST, else None; an error response raises."""
+    if not isinstance(d, dict) or d.get("type") != "control_response":
+        return None
+    response = d.get("response")
+    if not isinstance(response, dict) or response.get("request_id") != REQUEST_ID:
+        return None
+    if response.get("subtype") != "success" or not isinstance(response.get("response"), dict):
+        raise RuntimeError("claude returned an error")
+    return response["response"]
+
+
+def exchange(read_fd, write_fd, deadline):
+    """Write REQUEST, then read Claude Code's messages until its answer (other messages and non-JSON lines are
+    skipped). One deadline and one byte budget for the whole exchange; the bytes are read with os.read() after
+    select() into an own buffer, as in codex.Channel."""
+    data = REQUEST
+    while data:
+        _, writable, _ = select.select([], [write_fd], [], _left(deadline))
+        if writable:
+            data = data[os.write(write_fd, data):]
+    buffer, received = b"", 0
+    while True:
+        while b"\n" in buffer:
+            line, buffer = buffer.split(b"\n", 1)
+            if len(line) > MAX_LINE:
+                raise RuntimeError("claude message too long")
+            try:
+                d = loads(line)
+            except ValueError:
+                continue
+            answer = _answer(d)
+            if answer is not None:
+                return answer
+        if len(buffer) > MAX_LINE:
+            raise RuntimeError("claude message too long")
+        readable, _, _ = select.select([read_fd], [], [], _left(deadline))
+        if not readable:
+            continue
+        chunk = os.read(read_fd, 65536)
+        if not chunk:
+            raise RuntimeError("claude closed its output")
+        received += len(chunk)
+        if received > MAX_TOTAL:
+            raise RuntimeError("claude printed too much")
+        buffer += chunk
+
+
+def usage(settings):
+    """Claude Code's get_usage answer (a dict). NotConfigured without `claude`; RuntimeError without a cache folder
+    (no working folder for it) and for anything but a timely answer."""
+    claude = find_tool("claude")
+    if not claude:
+        raise NotConfigured("claude not installed")
+    cache = settings.get("cache_dir")
+    if not isinstance(cache, str):
+        raise RuntimeError("no cache folder")
+    cwd = private_dir(cache, WORKSPACE)
+    deadline = time.monotonic() + min(TIMEOUT, provider_budget(settings))
+    p = Popen([claude, *CLAUDE_ARGS], stdin=PIPE, stdout=PIPE, stderr=DEVNULL, bufsize=0, env=ENV, cwd=cwd)
+    try:
+        return exchange(p.stdout.fileno(), p.stdin.fileno(), deadline)
+    finally:
+        try:
+            p.stdin.close()  # end of input: Claude Code exits by itself
+        except OSError:
+            pass
+        try:
+            p.wait(timeout=max(0.1, min(EXIT_WAIT, deadline - time.monotonic())))
+        except TimeoutExpired:
+            p.kill()
+            p.wait(timeout=5)
+        p.stdout.close()
 
 
 def _model_name(limit):
@@ -102,45 +185,26 @@ def shares(items, limits):
 
 
 def read(settings):
-    try:
-        token = _token()
-        d = https_json(URL, {"Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20"})
-        del token
-    except SessionExpired:
-        r = _fallback()
-        r["status"] = "expired"
-        r["note"] = "Session expired: open Claude Code once"
-        return r
-
-    rows = rows_from_limits(d.get("limits")) or _legacy_rows(d)
+    d = usage(settings)
+    if d.get("rate_limits_available") is False:
+        raise NotConfigured("no subscription limits")  # an API key, Bedrock or Vertex: no plan limits to show
+    limits = d.get("rate_limits")
+    if not isinstance(limits, dict):
+        raise RuntimeError("no rate limits in the answer")
+    rows = rows_from_limits(limits.get("limits")) or _legacy_rows(limits)
     if not rows:
         raise RuntimeError("expected fields missing")
-    details = breakdown(d.get("seven_day_breakdown")) + shares(d.get("weekly_scoped_shares"), d.get("limits"))
-    extra = d.get("extra_usage")
+    details = breakdown(limits.get("seven_day_breakdown")) + shares(limits.get("weekly_scoped_shares"),
+                                                                    limits.get("limits"))
+    extra = limits.get("extra_usage")
     if isinstance(extra, dict) and extra.get("is_enabled"):
         details.append("Extra usage is on")
     r = result("CLAUDE", rows=rows, details=details)
     if settings.get("debug_shapes"):
-        r["debug"] = [debug_line(k, v) for k, v in d.items() if v is not None]
+        r["debug"] = [debug_line(k, v) for k, v in limits.items() if v is not None]
     return r
 
 
 def debug_line(key, value):
     """One top-level field of the response for `debug_shapes`: field names and value types only."""
     return f"{shape_key(key)}={shape(value)}"[:900]
-
-
-def _fallback():
-    """Local summary without percentages: tokens used today, per model."""
-    details = []
-    try:
-        with open(os.path.expanduser("~/.claude/stats-cache.json"), encoding="utf-8") as f:
-            d = loads(f.read())
-        today = date.today().isoformat()
-        day = next((x for x in d.get("dailyModelTokens", []) if x.get("date") == today), None)
-        if day:
-            for model, n in sorted((day.get("tokensByModel") or {}).items(), key=lambda x: -x[1]):
-                details.append(f"Today {model.replace('claude-', '')}: {short_number(n)} tokens")
-    except (OSError, ValueError, AttributeError, TypeError):
-        pass
-    return result("CLAUDE", status="unknown", details=details or ["No local record for today"])

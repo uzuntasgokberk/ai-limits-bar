@@ -35,8 +35,8 @@ import stat
 import time
 import unicodedata
 
-from ai_limits.common import (NotConfigured, Unavailable, find_tool, loads, localhost_json, read_json, result, row, run,
-                              to_epoch, write_private_json)
+from ai_limits.common import (NotConfigured, Unavailable, find_tool, loads, localhost_json, private_dir, provider_budget,
+                              read_json, result, row, run, to_epoch, write_private_json)
 
 ANTIGRAVITY_DIR = os.path.expanduser("~/.gemini/antigravity")
 HUB = os.path.join(ANTIGRAVITY_DIR, "daemon", "hub_*.json")
@@ -63,7 +63,6 @@ AGY_TIMEOUT = 10  # seconds for the /usage run (it took about 3.5 s; agy stops i
 AGY_WORKSPACE = "agy-workspace"  # in the cache folder: the empty 0700 working folder of the agy run
 AGY_OFF_FILE = "gemini-agy-off.json"  # in the cache folder: agy is not run again while its binary is unchanged
 AGY_MAX_OUTPUT = 1_000_000  # characters
-DEFAULT_BUDGET = 15  # seconds: main's default provider timeout, when settings give none
 TEXT_MAX = 200  # the first characters of a displayName, bucketId, window or resetTime (labels take 30, KIND 16)
 CSRF = re.compile(r"[A-Za-z0-9_.:-]{8,200}")
 
@@ -322,17 +321,8 @@ def _agy_identity(path):
 
 
 def _agy_workspace(cache):
-    """The empty private working folder for the agy run, created if needed; OSError for a symlink or a folder that
-    is not this user's own."""
-    path = os.path.join(cache, AGY_WORKSPACE)
-    if os.path.islink(cache):
-        raise OSError("cache folder is a symlink")
-    os.makedirs(path, mode=0o700, exist_ok=True)
-    st = os.lstat(path)
-    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
-        raise OSError("agy workspace is not a private folder")
-    os.chmod(path, 0o700, follow_symlinks=False)
-    return path
+    """The empty private working folder for the agy run (common.private_dir)."""
+    return private_dir(cache, AGY_WORKSPACE)
 
 
 def _agy(settings, deadline):
@@ -371,16 +361,8 @@ def _agy(settings, deadline):
     return summary_rows(summary) if summary else None
 
 
-def _budget(settings):
-    """Seconds this read may take: the provider's timeout_seconds (1-120, default 15) less half a second."""
-    t = settings.get("timeout_seconds")
-    if isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t):
-        t = DEFAULT_BUDGET
-    return min(max(float(t), 1.0), 120.0) - 0.5
-
-
 def read(settings):
-    deadline = time.monotonic() + _budget(settings)
+    deadline = time.monotonic() + provider_budget(settings)
     server = hub()
     if server:
         try:

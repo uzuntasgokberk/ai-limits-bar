@@ -1,11 +1,11 @@
-"""Shared helpers: tool lookup, shell-free subprocesses, HTTPS/localhost JSON, time parsing, result shapes.
+"""Shared helpers: tool lookup, shell-free subprocesses, localhost JSON, time parsing, result shapes.
 
 Security rules (also in SECURITY.md):
-- Credentials are never refreshed, written to disk, cached, printed or passed as process arguments.
-  They only travel in an HTTPS request header (or a localhost header for a local service's CSRF token).
+- No account credential is read: every provider is asked through its own tool, which keeps its own sign-in.
+  The one secret handled is a local service's CSRF token, sent only in a header to 127.0.0.1.
 - Subprocesses run without a shell, with fixed arguments and absolute paths.
-- HTTPS only for remote calls; redirects are never followed; response bodies are capped at 1 MB.
-- Requests to 127.0.0.1 never go through a proxy (environment or macOS system settings).
+- No request to the internet is sent from here; the only request is to 127.0.0.1, which never goes through a proxy
+  (environment or macOS system settings), never follows a redirect and reads at most 1 MB.
 - Error text never reaches the menu; only fixed messages defined in this code (see `Unavailable`).
 """
 import contextlib
@@ -14,6 +14,7 @@ import math
 import os
 import pwd
 import re
+import stat
 import subprocess
 import tempfile
 import time
@@ -26,14 +27,13 @@ _USER = pwd.getpwuid(os.getuid())
 HOME = _USER.pw_dir
 # SwiftBar may not have Homebrew on PATH; tools are looked up in known folders and run by absolute path.
 SEARCH_DIRS = ["/opt/homebrew/bin", "/usr/local/bin", os.path.join(HOME, ".local", "bin"), "/usr/bin", "/bin"]
-SECURITY = "/usr/bin/security"
 MAX_BODY = 1_000_000
 # The limit newer Pythons have built in; Python 3.9 has none and converts a 1 MB integer in seconds.
 MAX_INT_DIGITS = 4300
 
 
 def clean_env():
-    """The only environment this tool and its child tools (security, codex, gh, az) ever see. It is built
+    """The only environment this tool and its child tools (claude, codex, gh, az, agy, osascript) ever see. It is built
     from scratch and NEVER copied from os.environ: SwiftBar puts the query parameters of a
     `swiftbar://refreshplugin?...&KEY=value` link into the plugin's environment, so inherited variables
     (proxies, HOME, CODEX_HOME, certificate overrides ...) are attacker-controlled."""
@@ -108,14 +108,34 @@ def run(argv, timeout, cwd=None):
     return p.returncode, p.stdout, p.stderr
 
 
+def private_dir(parent, name):
+    """`parent/name`, an empty-to-start private working folder for a child tool, created if needed; OSError when
+    `parent` is a symlink or the folder is not a real folder of this user's own. Made 0700 every time."""
+    if os.path.islink(parent):
+        raise OSError("parent folder is a symlink")
+    path = os.path.join(parent, name)
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise OSError("working folder is not a private folder")
+    os.chmod(path, 0o700, follow_symlinks=False)
+    return path
+
+
+def provider_budget(settings, default=15):
+    """Seconds one provider read may take: its timeout_seconds (1-120, `default` when missing or not a number, as
+    in main) less half a second, so the read ends before main stops waiting for it."""
+    t = settings.get("timeout_seconds")
+    if isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t):
+        t = default
+    return min(max(float(t), 1.0), 120.0) - 0.5
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Redirects are not followed: urllib would copy the Authorization header to the new URL (even http)."""
+    """Redirects are not followed: urllib would copy the request's headers to the new URL."""
 
     def redirect_request(self, *args, **kwargs):
         return None
-
-
-_OPENER = urllib.request.build_opener(_NoRedirect)
 
 
 def local_opener():
@@ -143,7 +163,7 @@ def loads(text):
         raise ValueError("nested too deep") from None
 
 
-def _read_json(request, timeout, opener=_OPENER):
+def _read_json(request, timeout, opener):
     try:
         with opener.open(request, timeout=timeout) as response:
             body = response.read(MAX_BODY + 1)
@@ -165,18 +185,6 @@ def _read_json(request, timeout, opener=_OPENER):
         return loads(body)
     except ValueError:  # also an integer too long or nesting too deep (see loads)
         raise RuntimeError("response is not JSON") from None
-
-
-def https_json(url, headers, timeout=10, body=None):
-    """GET (or JSON POST when `body` is given). 401/403 -> SessionExpired, 404 -> NotConfigured.
-    Every error is re-raised with a fixed message and no chained context, so headers never leak."""
-    if not url.startswith("https://"):
-        raise ValueError("https only")
-    extra = {"Content-Type": "application/json"} if body is not None else {}
-    data = json.dumps(body).encode() if body is not None else None
-    request = urllib.request.Request(url, data=data, headers={"User-Agent": "ai-limits-bar/1.0",
-                                                              "Accept": "application/json", **extra, **headers})
-    return _read_json(request, timeout)
 
 
 def localhost_json(port, path, headers, body, timeout=8):

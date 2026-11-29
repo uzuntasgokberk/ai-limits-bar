@@ -70,7 +70,7 @@ def provider_guard(where):
 
 # Every way a provider module reaches the outside, as bound in that module (tests that need one patch it themselves,
 # and the guard is back when their patch ends). common's own functions stay real: the loopback tests use them.
-GUARDED_CALLS = [(claude, "run"), (claude, "https_json"), (codex, "find_tool"), (copilot, "run"),
+GUARDED_CALLS = [(claude, "find_tool"), (claude, "Popen"), (codex, "find_tool"), (copilot, "run"),
                  (copilot, "find_tool"), (foundry, "run"), (foundry, "find_tool"),
                  (gemini, "localhost_json"), (gemini, "run"), (gemini, "find_tool"),  # gemini: agy
                  (panel, "run"),  # panel.run: a real window
@@ -843,8 +843,16 @@ def loopback_server(status=200, headers=None, body=b"{}"):
 class Common(unittest.TestCase):
     def test_redirects_are_not_followed(self):
         self.assertIsNone(common._NoRedirect().redirect_request(None, None, 302, "", {}, "http://x"))
-        with self.assertRaises(ValueError):
-            common.https_json("http://example.com", {})
+
+    def test_no_provider_sends_a_request_to_the_internet_itself(self):
+        """Every provider is asked through its own tool (Foundry's Cost Management URL goes to `az rest`, which sends
+        it); the only request this code sends itself is common.localhost_json, to 127.0.0.1."""
+        self.assertFalse(hasattr(common, "https_json"))
+        for module in (claude, codex, copilot, foundry, gemini):
+            with open(module.__file__, encoding="utf-8") as f:
+                source = f.read()
+            for client in ("urllib", "http.client", "import socket", "_read_json"):
+                self.assertNotIn(client, source, module.__name__)
 
     def test_localhost_only(self):
         for port in (0, 70000, "80", True):
@@ -1207,54 +1215,6 @@ class Providers(unittest.TestCase):
                     with self.assertRaises(ValueError):  # main shows its fixed "Couldn't read"
                         copilot.read({})
                     self.assertLess(time.monotonic() - start, 1.0)
-
-    def test_claude_keychain_item_with_too_long_an_integer_fails_like_one_that_is_not_json(self):
-        item = '{"claudeAiOauth": {"accessToken": "demo-token", "expiresAt": 4102444800000, "demoCount": %s}}'
-        calls = []
-
-        def fake_https(url, headers, **kwargs):
-            calls.append(url)
-            return {"limits": [{"kind": "session", "percent": 5}]}
-        with mock.patch.object(claude, "https_json", fake_https):
-            with mock.patch.object(claude, "run", return_value=(0, item % 7, "")):
-                self.assertEqual(claude.read({})["rows"][0]["percent"], 5.0)
-            self.assertEqual(len(calls), 1)
-            calls.clear()
-            for what, out in [("not JSON", "{not json")] + [(f"{len(d)} digits", item % d) for d in long_ints()]:
-                with self.subTest(what), mock.patch.object(claude, "run", return_value=(0, out, "")):
-                    start = time.monotonic()
-                    with self.assertRaises(ValueError):  # main shows its fixed "Couldn't read"
-                        claude.read({})
-                    self.assertLess(time.monotonic() - start, 1.0)
-        self.assertEqual(calls, [])  # the token never went out
-
-    def test_claude_stats_file_with_too_long_an_integer_is_ignored_like_one_that_is_not_json(self):
-        stats = '{"dailyModelTokens": [{"date": "%s", "tokensByModel": {"claude-demo": 1200}}], "demoCount": %s}'
-        expired = '{"claudeAiOauth": {"accessToken": "demo-token", "expiresAt": 1000}}'
-        real_open = open
-        with tempfile.TemporaryDirectory() as d:
-            path = os.path.join(d, "stats-cache.json")
-
-            def fake_open(file, *args, **kwargs):
-                """claude._fallback's file, redirected: ~/.claude is never opened."""
-                if not str(file).endswith(os.path.join(".claude", "stats-cache.json")):
-                    raise AssertionError(f"unexpected open in claude: {file}")
-                return real_open(path, *args, **kwargs)
-            with mock.patch.object(claude, "open", fake_open, create=True), \
-                    mock.patch.object(claude, "run", return_value=(0, expired, "")):
-                today = datetime.now().strftime("%Y-%m-%d")  # claude uses the local date too
-                bad = [("not JSON", "{not json")] + [(f"{len(x)} digits", stats % (today, x)) for x in long_ints()]
-                for what, text in [("valid", stats % (today, 7))] + bad:
-                    with self.subTest(what):
-                        with real_open(path, "w", encoding="utf-8") as f:
-                            f.write(text)
-                        start = time.monotonic()
-                        r = claude.read({})
-                        self.assertLess(time.monotonic() - start, 1.0)
-                        self.assertEqual((r["status"], r["note"]),
-                                         ("expired", "Session expired: open Claude Code once"))
-                        self.assertEqual(r["details"], ["Today demo: 1.2K tokens"] if what == "valid"
-                                         else ["No local record for today"])
 
     def test_gemini_hub_file_with_too_long_an_integer_is_skipped_like_one_that_is_not_json(self):
         hub = '{"pid": %d, "httpPort": %d, "csrfToken": "abcdefgh12", "demoCount": %s}'
@@ -1783,6 +1743,178 @@ def agy_usage(groups=None, **top):
          "command": {"name": "usage", "data": {"description": "Example description.", "groups": groups}}}
     d.update(top)
     return d
+
+
+def claude_usage(**top):
+    """Claude Code's get_usage answer as observed (Claude Code 2.1.330, Nov 2026): the same keys and nesting where
+    this tool reads them, made-up numbers, texts and times. rate_limits is the answer of /api/oauth/usage."""
+    future = "2031-05-30T08:00:00.000000+00:00"
+    limits = [{"kind": "session", "group": "session", "percent": 37, "severity": "normal", "resets_at": future,
+               "scope": None, "is_active": False},
+              {"kind": "weekly_all", "group": "weekly", "percent": 64, "severity": "warning", "resets_at": future,
+               "scope": None, "is_active": True},
+              {"kind": "weekly_scoped", "group": "weekly", "percent": 40, "severity": "normal", "resets_at": future,
+               "scope": {"model": {"id": None, "display_name": "Fable"}, "surface": None}, "is_active": False}]
+    rate_limits = {
+        "five_hour": {"utilization": 37, "resets_at": future, "limit_dollars": None, "used_dollars": None},
+        "seven_day": {"utilization": 64, "resets_at": future, "limit_dollars": None, "used_dollars": None},
+        "seven_day_oauth_apps": None, "seven_day_opus": None, "seven_day_sonnet": None,
+        "extra_usage": {"is_enabled": False, "monthly_limit": None, "used_credits": None, "utilization": None},
+        "limits": limits,
+        "spend": {"used": {"amount_minor": 0, "currency": "XXX", "exponent": 2}, "percent": 0, "enabled": False},
+        "seven_day_breakdown": {"as_of": future, "window_started_at": future, "rows": [
+            {"key": "claude_code", "display_name": "Claude Code", "percent": 60, "percent_of_limit": 50},
+            {"key": "chat", "display_name": "Chats", "percent": 40, "percent_of_limit": 33}]},
+        "weekly_scoped_shares": [{"limit_index": 2, "used_percent_of_weekly": 40, "allowance_percent_of_weekly": 50}]}
+    d = {"session": {"total_cost_usd": 0, "total_api_duration_ms": 0, "total_duration_ms": 0, "total_lines_added": 0,
+                     "total_lines_removed": 0, "model_usage": {}},
+         "subscription_type": "team", "rate_limits_available": True, "rate_limits": rate_limits}
+    d.update(top)
+    return d
+
+
+def control_response(answer, request_id=None, subtype="success"):
+    return (json.dumps({"type": "control_response", "response": {
+        "subtype": subtype, "request_id": claude.REQUEST_ID if request_id is None else request_id,
+        "response": answer}}) + "\n").encode()
+
+
+class FakeClaude:
+    """Stands in for the claude process with real pipes, so select() and os.read() work: it has already printed
+    `output`; with `stay_open` its output stays open after that (Claude Code waiting for more input); without
+    `exits` it does not exit when its input is closed, so it has to be killed."""
+
+    def __init__(self, output=b"", stay_open=False, exits=True):
+        in_r, in_w = os.pipe()
+        out_r, out_w = os.pipe()
+        self.stdin, self.stdout = os.fdopen(in_w, "wb", buffering=0), os.fdopen(out_r, "rb", buffering=0)
+        self.in_r, self.out_w = in_r, out_w
+        os.write(out_w, output)  # small: below the pipe's buffer
+        if not stay_open:
+            os.close(out_w)
+            self.out_w = None
+        self.exits, self.killed, self.waits = exits, False, []
+
+    def written(self):
+        """Everything the plugin wrote; it closed its end, so this ends."""
+        data = b""
+        while True:
+            chunk = os.read(self.in_r, 65536)
+            if not chunk:
+                return data
+            data += chunk
+
+    def wait(self, timeout=None):
+        self.waits.append(timeout)
+        if not self.exits and not self.killed:
+            raise subprocess.TimeoutExpired("claude", timeout)
+        return 0
+
+    def kill(self):
+        self.killed = True
+
+    def close(self):
+        for fd in (self.in_r, self.out_w):
+            if fd is not None:
+                os.close(fd)
+        for f in (self.stdin, self.stdout):
+            if not f.closed:
+                f.close()
+
+
+class ClaudeCode(unittest.TestCase):
+    """Claude's limits come from Claude Code's own get_usage answer: a fake claude process, never the real one."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.cache = os.path.join(folder.name, "cache")
+        os.makedirs(self.cache)
+        self.started, self.fake = [], None
+
+    def read(self, output=None, settings=None, tool="/demo/bin/claude", **proc):
+        self.fake = FakeClaude(control_response(claude_usage()) if output is None else output, **proc)
+        self.addCleanup(self.fake.close)
+
+        def popen(argv, **kwargs):
+            self.started.append((argv, kwargs))
+            return self.fake
+        with mock.patch.object(claude, "find_tool", lambda name: tool if name == "claude" else None), \
+                mock.patch.object(claude, "Popen", popen):
+            return claude.read(dict({"cache_dir": self.cache}, **(settings or {})))
+
+    def test_rows_and_details_come_from_claude_codes_answer(self):
+        r = render.normalize(self.read())
+        self.assertEqual([(x["label"], x["percent"], x["window"]) for x in r["rows"]],
+                         [("5-hour", 37.0, "5h"), ("Weekly", 64.0, "weekly"), ("Weekly Fable", 40.0, None)])
+        self.assertEqual(r["rows"][0]["resets"], common.to_epoch("2031-05-30T08:00:00.000000+00:00"))
+        self.assertEqual(r["details"], ["This week by surface (% of limit): Claude Code 50%, Chats 33%",
+                                        "Fable share: 50% of the weekly limit, 40% used"])
+        older = claude_usage()
+        del older["rate_limits"]["limits"]  # the endpoint's older shape: five_hour / seven_day only
+        self.assertEqual([x["label"] for x in self.read(control_response(older))["rows"]], ["5-hour", "Weekly"])
+
+    def test_the_only_input_is_the_fixed_request_in_a_quiet_private_run(self):
+        self.read()
+        (argv, kwargs), = self.started
+        self.assertEqual(argv, ["/demo/bin/claude", "-p", "--safe-mode", "--no-session-persistence",
+                                "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
+        workspace = os.path.join(self.cache, claude.WORKSPACE)
+        self.assertEqual(kwargs, {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL,
+                                  "bufsize": 0, "env": common.ENV, "cwd": workspace})
+        self.assertEqual((stat.S_IMODE(os.stat(workspace).st_mode), os.listdir(workspace)), (0o700, []))
+        self.assertEqual(self.fake.written(), claude.REQUEST)  # no message, so no model turn
+        self.assertEqual(json.loads(claude.REQUEST), {"type": "control_request", "request_id": claude.REQUEST_ID,
+                                                      "request": {"subtype": "get_usage", "skip_behaviors": True}})
+        self.assertTrue(self.fake.stdin.closed)
+        self.assertFalse(self.fake.killed)  # it exited by itself once its input was closed
+        self.assertLessEqual(self.fake.waits[0], claude.EXIT_WAIT)
+
+    def test_other_messages_and_answers_to_other_requests_are_skipped(self):
+        noise = (b"not json\n" + json.dumps({"type": "system", "subtype": "init"}).encode() + b"\n"
+                 + control_response({"rate_limits": None}, request_id="someone-else"))
+        r = self.read(noise + control_response(claude_usage()))
+        self.assertEqual(len(r["rows"]), 3)
+
+    def test_an_error_or_an_answer_without_limits_fails(self):
+        no_rows = claude_usage()
+        no_rows["rate_limits"] = {"limits": [], "five_hour": None}
+        for what, output in [("error", control_response({"error": "unknown request"}, subtype="error")),
+                             ("error without answer", control_response(None)),
+                             ("no rate limits", control_response(claude_usage(rate_limits=None))),
+                             ("no rows", control_response(no_rows)), ("closed output", b""),
+                             ("not json", b"{not json\n")]:
+            with self.subTest(what), self.assertRaises(RuntimeError):
+                self.read(output)
+
+    def test_no_plan_limits_hides_the_section(self):
+        with self.assertRaises(common.NotConfigured):  # an API key, Bedrock or Vertex
+            self.read(control_response(claude_usage(rate_limits_available=False, rate_limits=None)))
+
+    def test_nothing_runs_without_claude_or_a_cache_folder(self):
+        with self.assertRaises(common.NotConfigured):
+            self.read(tool=None)
+        with mock.patch.object(claude, "find_tool", lambda name: "/demo/bin/claude"), \
+                self.assertRaisesRegex(RuntimeError, "no cache folder"):
+            claude.read({})
+        self.assertEqual(self.started, [])
+
+    def test_no_answer_in_time_stops_claude(self):
+        for settings, patch in [({}, 0.3), ({"timeout_seconds": 1}, 30)]:  # its own limit, or the provider's
+            with self.subTest(settings=settings), mock.patch.object(claude, "TIMEOUT", patch):
+                start = time.monotonic()
+                with self.assertRaisesRegex(RuntimeError, "in time"):
+                    self.read(b"", settings, stay_open=True, exits=False)
+                self.assertLess(time.monotonic() - start, 1.5)
+                self.assertTrue(self.fake.killed)
+
+    def test_too_much_output_fails(self):
+        with mock.patch.object(claude, "MAX_LINE", 100), self.assertRaisesRegex(RuntimeError, "too long"):
+            self.read(b"x" * 200 + b"\n" + control_response(claude_usage()))
+        with mock.patch.object(claude, "MAX_LINE", 100), self.assertRaisesRegex(RuntimeError, "too long"):
+            self.read(b"x" * 200, stay_open=True)  # no line end at all
+        with mock.patch.object(claude, "MAX_TOTAL", 500), self.assertRaisesRegex(RuntimeError, "too much"):
+            self.read(b"{}\n" * 300, stay_open=True)
 
 
 class GeminiAgy(unittest.TestCase):
@@ -3537,7 +3669,7 @@ class ProviderGuard(unittest.TestCase):
 
     def test_the_real_call_still_cannot_reach_a_provider(self):
         # What the real main.call runs (each provider's read) stops at the provider modules' own guards.
-        for provider, settings, where in [(claude, {}, "claude.run"), (codex, {}, "codex.find_tool"),
+        for provider, settings, where in [(claude, {}, "claude.find_tool"), (codex, {}, "codex.find_tool"),
                                           (copilot, {}, "copilot.find_tool"),
                                           (foundry, {"resource_group": "rg"}, "foundry.find_tool")]:
             with self.assertRaisesRegex(RealProviderRead, where):
