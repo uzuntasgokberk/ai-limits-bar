@@ -18,14 +18,18 @@ app-server. `/usage` is one of the read-only slash commands agy answers itself i
 tokens; agy reloads the quota from Google for it. Its JSON `command.data` has the same groups and buckets as the
 local summary (other field names), so the rows and labels are the same. Because an agy that did not know this
 answer would send "/usage" to a model as a prompt, it is run only when `agy --version` is at least
-AGY_MIN_VERSION, the answer is used only when it is plainly the command's own (SUCCESS, command `usage`, no
-turn, no tokens), and an answer that shows a model turn turns this source off until the agy binary changes
-(AGY_OFF_FILE). It runs with ENV, no input, an empty private working folder (agy treats it as its workspace),
-plan mode, its sandbox, its own 8-second limit and its log sent to /dev/null. `"agy": false` in the Gemini
-entry of config.json turns this source off.
+AGY_MIN_VERSION, and the answer is used only when it is plainly the command's own (exit code 0, SUCCESS, command
+`usage`, no turn, no tokens). AGY_OFF_FILE is written before each `/usage` run, as a pause, and deleted only
+after such an answer: after a run that did not end that way (a timeout, an error, text that is not the answer,
+the plugin stopped meanwhile) agy is not run for AGY_PAUSES (15 minutes, then 1 hour, 6 hours, then 24 hours at
+a time). An answer that shows a model turn (turns, tokens, or a SUCCESS reply that is not the command's) turns
+this source off until the agy binary changes. It runs with ENV, no input, an empty private working folder (agy
+treats it as its workspace), plan mode, its sandbox, its own 8-second limit and its log sent to /dev/null.
+`"agy": false` in the Gemini entry of config.json turns this source off.
 
 No Google credential is read here: both sources sign in to Google on their own.
 """
+import contextlib
 import glob
 import itertools
 import math
@@ -61,7 +65,10 @@ AGY_VERSION = re.compile(r"(\d{1,4})\.(\d{1,4})\.(\d{1,6})")  # `agy --version` 
 AGY_VERSION_TIMEOUT = 3  # seconds
 AGY_TIMEOUT = 10  # seconds for the /usage run (it took about 3.5 s; agy stops itself after 8)
 AGY_WORKSPACE = "agy-workspace"  # in the cache folder: the empty 0700 working folder of the agy run
-AGY_OFF_FILE = "gemini-agy-off.json"  # in the cache folder: agy is not run again while its binary is unchanged
+AGY_OFF_FILE = "gemini-agy-off.json"  # in the cache folder: a pause, or off for good while the binary is unchanged
+# Seconds agy is paused after 1, 2, 3, then 4 or more runs in a row without the command's own answer.
+AGY_PAUSES = (15 * 60, 60 * 60, 6 * 3600, 24 * 3600)
+AGY_USAGE_NODES = 1000  # values looked at inside an agy answer's `usage` for a token count
 AGY_MAX_OUTPUT = 1_000_000  # characters
 TEXT_MAX = 200  # the first characters of a displayName, bucketId, window or resetTime (labels take 30, KIND 16)
 CSRF = re.compile(r"[A-Za-z0-9_.:-]{8,200}")
@@ -281,8 +288,12 @@ def agy_summary(d):
     it is plainly the slash command's own answer: status SUCCESS, command `usage`, no turn and no tokens.
     Shape (observed Nov 2026, agy 1.5.18): {status, num_turns: 0, usage: {..._tokens: 0}, command: {name: "usage",
     data: {groups: [{name, description, buckets: [{id, name, description?, window, remaining_fraction,
-    reset_time}]}]}}}; a window that has not started has remaining_fraction 1 and reset_time 1970-01-01T00:00:00Z."""
-    if not isinstance(d, dict) or d.get("status") != "SUCCESS" or _agy_ran_a_turn(d) or d.get("num_turns") != 0:
+    reset_time}]}]}}}; a window that has not started has remaining_fraction 1 and reset_time 1970-01-01T00:00:00Z.
+    num_turns must be the number 0 (not False)."""
+    if not isinstance(d, dict) or d.get("status") != "SUCCESS" or _agy_ran_a_turn(d):
+        return None
+    turns = d.get("num_turns")
+    if not _number(turns) or turns != 0:
         return None
     command = d.get("command")
     if not isinstance(command, dict) or command.get("name") != "usage" or not isinstance(command.get("data"), dict):
@@ -301,18 +312,32 @@ def agy_summary(d):
     return {"response": {"groups": out}}
 
 
+def _number(x):
+    """True for an int or float that is not a bool (a turn or token count)."""
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
 def _agy_ran_a_turn(d):
-    """True when an agy answer shows a model turn: a positive num_turns or token count, or a reply that is not the
-    `usage` command's. Such an answer means this agy sent "/usage" to a model."""
+    """True on positive evidence that agy sent "/usage" to a model: num_turns above 0, a number above 0 anywhere
+    inside `usage` (nested dicts and lists included; at most AGY_USAGE_NODES values are looked at), or status
+    SUCCESS with a reply that is not the `usage` command's. False for anything else, e.g. an error answer without
+    turns or tokens."""
     if not isinstance(d, dict):
         return False
     turns = d.get("num_turns")
-    usage = d.get("usage") if isinstance(d.get("usage"), dict) else {}
-    counts = [turns, *usage.values()]
-    if any(isinstance(n, (int, float)) and not isinstance(n, bool) and n > 0 for n in counts):
+    if _number(turns) and turns > 0:
         return True
+    todo, budget = [d.get("usage")], AGY_USAGE_NODES
+    while todo:
+        x = todo.pop()
+        if _number(x) and x > 0:
+            return True
+        inner = x.values() if isinstance(x, dict) else x if isinstance(x, list) else ()
+        inner = list(itertools.islice(inner, budget))  # never more than the budget is copied or looked at
+        budget -= len(inner)
+        todo.extend(inner)
     command = d.get("command")
-    return not (isinstance(command, dict) and command.get("name") == "usage")
+    return d.get("status") == "SUCCESS" and not (isinstance(command, dict) and command.get("name") == "usage")
 
 
 def _agy_identity(path):
@@ -325,9 +350,30 @@ def _agy_workspace(cache):
     return private_dir(cache, AGY_WORKSPACE)
 
 
+def _agy_state(cache, identity):
+    """-> (blocked, failures) from AGY_OFF_FILE for the agy binary `identity`. A file without `failures` (a model
+    turn), a pause not yet over (abs(now - time) below AGY_PAUSES for its count, so a clock set back cannot make it
+    longer) and a malformed file (`failures` not an int of at least 1, `time` not a finite number) block it. Only a
+    pause that is over gives its count; a missing or unreadable file, one that is not a dict or one for another
+    binary gives (False, 0)."""
+    off = read_json(os.path.join(cache, AGY_OFF_FILE))
+    if not isinstance(off, dict) or off.get("binary") != identity:
+        return False, 0
+    if "failures" not in off:
+        return True, 0  # this agy once answered with a model turn
+    failures, since = off["failures"], off.get("time")
+    if (isinstance(failures, bool) or not isinstance(failures, int) or failures < 1 or not _number(since)
+            or not math.isfinite(since)):
+        return True, 0  # not a file this code wrote: off, to be safe
+    return abs(time.time() - since) < AGY_PAUSES[min(failures, len(AGY_PAUSES)) - 1], failures
+
+
 def _agy(settings, deadline):
-    """-> (rows, details) from `agy -p "/usage"`, or None (turned off, no cache folder, agy missing or too old, not
-    enough time left, an answer that is not the command's own). See the module docstring for the safeguards."""
+    """-> (rows, details) from `agy -p "/usage"`, or None (turned off, no cache folder, agy missing or too old, off
+    or paused by AGY_OFF_FILE, not enough time left, an answer that is not the command's own). Before the /usage run
+    AGY_OFF_FILE gets a pause with one failure more; an answer showing a model turn replaces it with the permanent
+    shape, and only the command's own answer (exit code 0, agy_summary) deletes it. Exceptions, a timeout included,
+    reach the caller with the pause already written. See the module docstring for the safeguards."""
     cache = settings.get("cache_dir")
     if settings.get("agy") is False or not isinstance(cache, str) or not cache:
         return None
@@ -335,9 +381,9 @@ def _agy(settings, deadline):
     if not path:
         return None
     identity = _agy_identity(path)
-    off = read_json(os.path.join(cache, AGY_OFF_FILE))
-    if isinstance(off, dict) and off.get("binary") == identity:
-        return None  # this agy once answered with a model turn
+    blocked, failures = _agy_state(cache, identity)
+    if blocked:
+        return None  # a model turn once, a malformed file, or a pause not yet over
     if deadline - time.monotonic() < AGY_VERSION_TIMEOUT + AGY_TIMEOUT + 1:
         return None  # it would be stopped before its own 8-second limit
     code, out, _ = run([path, "--version"], AGY_VERSION_TIMEOUT)
@@ -347,7 +393,10 @@ def _agy(settings, deadline):
     left = deadline - time.monotonic()
     if left < AGY_TIMEOUT:
         return None
-    code, out, _ = run([path, *AGY_ARGS], AGY_TIMEOUT, cwd=_agy_workspace(cache))
+    workspace = _agy_workspace(cache)
+    # Written first: if this run times out, fails, prints something else or the plugin is stopped, the pause stays.
+    write_private_json(cache, AGY_OFF_FILE, {"binary": identity, "time": time.time(), "failures": failures + 1})
+    code, out, _ = run([path, *AGY_ARGS], AGY_TIMEOUT, cwd=workspace)
     if not isinstance(out, str) or len(out) > AGY_MAX_OUTPUT:
         return None
     try:
@@ -358,7 +407,11 @@ def _agy(settings, deadline):
         write_private_json(cache, AGY_OFF_FILE, {"binary": identity, "time": time.time()})
         return None
     summary = agy_summary(d) if code == 0 else None
-    return summary_rows(summary) if summary else None
+    if summary is None:
+        return None  # not the command's own answer: the pause stays
+    with contextlib.suppress(OSError):
+        os.remove(os.path.join(cache, AGY_OFF_FILE))
+    return summary_rows(summary)
 
 
 def read(settings):

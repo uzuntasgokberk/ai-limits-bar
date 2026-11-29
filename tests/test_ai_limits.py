@@ -1931,18 +1931,48 @@ class GeminiAgy(unittest.TestCase):
             f.write("not run")
         self.calls = []
 
-    def fake_run(self, version="1.5.18\n", answer=None, code=0):
+    def fake_run(self, version="1.5.18\n", answer=None, code=0, raw=None, fail=None, during=None):
+        """agy: prints `version` for --version; for /usage calls `during`, then raises `fail` if given, else prints
+        `raw` or the JSON of `answer` (a good answer by default) with exit code `code`."""
         def run(argv, timeout, cwd=None):
             self.calls.append((list(argv), timeout, cwd))
             if argv[1:] == ["--version"]:
                 return 0, version, ""
-            return code, json.dumps(agy_usage() if answer is None else answer), ""
+            if during:
+                during()
+            if fail is not None:
+                raise fail
+            return code, json.dumps(agy_usage() if answer is None else answer) if raw is None else raw, ""
         return run
 
     def read(self, settings=None, **fake):
         with mock.patch.object(gemini, "find_tool", lambda name: self.agy if name == "agy" else None), \
                 mock.patch.object(gemini, "run", self.fake_run(**fake)):
             return gemini.read(dict({"cache_dir": self.cache}, **(settings or {})))
+
+    def read_fails(self, **fake):
+        """read() with this fake gives no rows (agy not run, or no usable answer); returns the state file after it."""
+        with self.assertRaises(common.NotConfigured):
+            self.read(**fake)
+        return self.state()
+
+    def state(self):
+        return common.read_json(os.path.join(self.cache, gemini.AGY_OFF_FILE))
+
+    def set_state(self, **state):
+        common.write_private_json(self.cache, gemini.AGY_OFF_FILE, dict({"binary": gemini._agy_identity(self.agy)},
+                                                                      **state))
+
+    def age(self, seconds):
+        """Moves the state file's time `seconds` back, as if that much time had passed since it was written."""
+        state = self.state()
+        common.write_private_json(self.cache, gemini.AGY_OFF_FILE, dict(state, time=state["time"] - seconds))
+
+    def assert_not_run(self, **fake):
+        """read() starts no process at all, not even `agy --version`."""
+        self.calls = []
+        self.read_fails(**fake)
+        self.assertEqual(self.calls, [])
 
     def test_rows_and_labels_match_the_local_summary(self):
         r = render.normalize(self.read())
@@ -1996,7 +2026,7 @@ class GeminiAgy(unittest.TestCase):
             shutil.rmtree(self.cache, ignore_errors=True)
             with self.subTest(answer=answer), self.assertRaises(common.NotConfigured):
                 self.read(answer=answer)
-            self.assertTrue(os.path.exists(os.path.join(self.cache, gemini.AGY_OFF_FILE)))
+            self.assertEqual(sorted(self.state()), ["binary", "time"])  # off for good: no failure count, no pause
             self.calls = []
             with self.assertRaises(common.NotConfigured):
                 self.read()  # a good answer would be there now, but agy is not run again
@@ -2019,6 +2049,8 @@ class GeminiAgy(unittest.TestCase):
 
     def test_text_that_is_not_json_or_too_long_is_ignored(self):
         for out in ("not json", "{" * 100000, json.dumps(agy_usage()) + " " * gemini.AGY_MAX_OUTPUT):
+            shutil.rmtree(self.cache, ignore_errors=True)  # the pause of the one before would keep agy from running
+
             def run(argv, timeout, cwd=None, out=out):
                 return 0, "1.5.18" if argv[1:] == ["--version"] else out, ""
             with self.subTest(out=out[:20]), \
@@ -2077,6 +2109,128 @@ class GeminiAgy(unittest.TestCase):
         with self.assertRaises(common.NotConfigured):
             self.read()
         self.assertEqual([c[0][1:] for c in self.calls], [["--version"]])
+        self.assertIsNone(self.state())  # nothing recorded for a run that never started
+
+    def test_a_timeout_pauses_agy_and_the_next_read_starts_no_process(self):
+        state = self.read_fails(fail=subprocess.TimeoutExpired(["agy"], gemini.AGY_TIMEOUT))
+        self.assertEqual((state["binary"], state["failures"]), (gemini._agy_identity(self.agy), 1))
+        self.assertLess(abs(state["time"] - time.time()), 60)
+        self.assert_not_run()  # a good answer would be there now, but the pause is not over
+
+    def test_runs_without_the_commands_own_answer_pause_agy_without_turning_it_off(self):
+        error = agy_usage(status="ERROR", command=None, response="Example error text.")  # no turn, no tokens
+        for name, fake in [("not JSON", dict(raw="not json")),
+                           ("too long", dict(raw=json.dumps(agy_usage()) + " " * gemini.AGY_MAX_OUTPUT)),
+                           ("a JSON list", dict(answer=[])), ("ERROR status", dict(answer=agy_usage(status="ERROR"))),
+                           ("error answer", dict(answer=error)), ("exit code 1", dict(code=1))]:
+            shutil.rmtree(self.cache, ignore_errors=True)
+            with self.subTest(name):
+                self.assertEqual(self.read_fails(**fake)["failures"], 1)  # a pause, not the permanent shape
+                self.assert_not_run()
+
+    def test_the_pause_with_one_failure_more_is_on_disk_before_agy_starts(self):
+        self.set_state(time=time.time() - 2 * 3600, failures=2)  # an hour-long pause, over
+        seen = []
+        self.assertEqual(len(self.read(during=lambda: seen.append(self.state()))["rows"]), 4)
+        self.assertEqual([s["failures"] for s in seen], [3])
+
+    def test_the_pause_stays_when_the_plugin_stops_while_agy_runs(self):
+        with self.assertRaises(KeyboardInterrupt):  # read() does not catch it: the plugin process ends here
+            self.read(fail=KeyboardInterrupt())
+        self.assertEqual(self.state()["failures"], 1)
+
+    def test_agy_is_not_started_when_the_pause_cannot_be_written(self):
+        def refuse(*args, **kwargs):
+            raise OSError("cache folder not writable")
+
+        with mock.patch.object(gemini, "write_private_json", refuse):
+            self.read_fails()
+        self.assertEqual([c[0][1:] for c in self.calls], [["--version"]])
+
+    def test_agy_runs_again_once_the_pause_is_over(self):
+        self.read_fails(code=1)
+        self.age(14 * 60)
+        self.assert_not_run()
+        self.age(2 * 60)  # 16 minutes after the failed run
+        self.assertEqual(len(self.read()["rows"]), 4)
+
+    def test_a_second_failure_in_a_row_pauses_agy_for_an_hour(self):
+        self.read_fails(code=1)
+        self.age(16 * 60)
+        self.assertEqual(self.read_fails(code=1)["failures"], 2)
+        self.age(16 * 60)
+        self.assert_not_run()
+        self.age(43 * 60)  # 59 minutes after the second failed run
+        self.assert_not_run()
+        self.age(2 * 60)
+        self.assertEqual(len(self.read()["rows"]), 4)
+
+    def test_the_pause_grows_with_each_failure_in_a_row_up_to_a_day(self):
+        for failures, pause in [(1, 900), (2, 3600), (3, 6 * 3600), (4, 24 * 3600), (5, 24 * 3600), (6, 24 * 3600)]:
+            with self.subTest(failures=failures):
+                self.assertEqual(self.read_fails(code=1)["failures"], failures)
+                self.age(pause - 60)
+                self.assert_not_run()
+                self.age(120)  # a minute after the pause: the next run starts (and fails again)
+        self.set_state(time=time.time() - 24 * 3600 - 60, failures=1000)
+        self.assertEqual(self.read_fails(code=1)["failures"], 1001)
+
+    def test_a_pause_dated_in_the_future_lasts_no_longer_than_its_length(self):
+        self.set_state(time=time.time() + 10 * 60, failures=1)  # the clock was set back since it was written
+        self.assert_not_run()
+        self.set_state(time=time.time() + 20 * 60, failures=1)
+        self.assertEqual(len(self.read()["rows"]), 4)
+
+    def test_a_clean_answer_ends_the_pause_and_the_count_starts_again(self):
+        self.set_state(time=time.time() - 7 * 3600, failures=3)  # a six-hour pause, over
+        self.assertEqual(len(self.read()["rows"]), 4)
+        self.assertIsNone(self.state())
+        self.assertEqual(self.read_fails(code=1)["failures"], 1)
+
+    def test_a_model_turn_keeps_agy_off_after_any_pause_would_be_over(self):
+        self.read_fails(answer=agy_usage(num_turns=1, command=None, response="Here is your usage ..."))
+        self.age(30 * 86400)
+        self.assert_not_run()
+
+    def test_a_token_count_nested_inside_usage_is_a_model_turn(self):
+        for usage in ({"tokens": {"input": 5}}, {"by_model": [{"input_tokens": 0}, {"output_tokens": 0.5}]}):
+            shutil.rmtree(self.cache, ignore_errors=True)
+            with self.subTest(usage=usage):
+                self.assertEqual(sorted(self.read_fails(answer=agy_usage(usage=usage))), ["binary", "time"])
+
+    def test_num_turns_false_is_not_zero_turns(self):
+        self.assertIsNone(gemini.agy_summary(agy_usage(num_turns=False)))
+        self.assertIsNotNone(gemini.agy_summary(agy_usage(num_turns=0)))
+        self.assertEqual(self.read_fails(answer=agy_usage(num_turns=False))["failures"], 1)
+
+    def test_a_changed_binary_ignores_the_pause_of_the_old_one(self):
+        self.set_state(time=time.time(), failures=3)
+        with open(self.agy, "a") as f:
+            f.write(" changed")  # an updated agy (other size)
+        state = self.read_fails(code=1)
+        self.assertEqual((state["binary"], state["failures"]), (gemini._agy_identity(self.agy), 1))
+
+    def test_a_state_file_that_is_not_one_for_this_binary_is_ignored(self):
+        for content in ("[1, 2]", "not json", "", json.dumps({"time": time.time(), "failures": 2})):
+            os.makedirs(self.cache, exist_ok=True)
+            with open(os.path.join(self.cache, gemini.AGY_OFF_FILE), "w") as f:
+                f.write(content)
+            with self.subTest(content=content):
+                self.assertEqual(self.read_fails(code=1)["failures"], 1)
+
+    def test_a_malformed_state_file_for_this_binary_keeps_agy_off(self):
+        old = time.time() - 30 * 86400  # any pause would be over
+        for state in (dict(time=old, failures="x"), dict(time=old, failures=True), dict(time=old, failures=0),
+                      dict(time=old, failures=2.0), dict(time=old, failures=None), dict(time="y", failures=1),
+                      dict(failures=1), dict(time=float("nan"), failures=1), dict(time=float("inf"), failures=1),
+                      dict(time=True, failures=1)):
+            with self.subTest(state=state):
+                self.set_state(**state)
+                self.assert_not_run()
+
+    def test_a_successful_read_leaves_no_state_file(self):
+        self.assertEqual(len(self.read()["rows"]), 4)
+        self.assertFalse(os.path.exists(os.path.join(self.cache, gemini.AGY_OFF_FILE)))
 
 
 class WindowFields(unittest.TestCase):
