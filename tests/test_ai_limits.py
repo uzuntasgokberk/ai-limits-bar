@@ -1991,6 +1991,23 @@ class ClaudeCode(unittest.TestCase):
                 self.assertLess(time.monotonic() - start, 1.5)
                 self.assertTrue(self.fake.killed)
 
+    def test_after_a_timeout_claude_gets_the_rest_of_the_providers_time_to_exit(self):
+        with mock.patch.object(claude, "TIMEOUT", 0.3), self.assertRaisesRegex(RuntimeError, "in time"):
+            self.read(b"", stay_open=True, exits=False)  # the default provider timeout: 15 s
+        self.assertGreater(self.fake.waits[0], 1)
+        self.assertLessEqual(self.fake.waits[0], claude.EXIT_WAIT)
+        self.assertTrue(self.fake.killed)  # it did not exit (the fake raises at once instead of waiting)
+
+    def test_after_a_timeout_with_no_provider_time_left_claude_gets_the_shortest_wait(self):
+        with self.assertRaisesRegex(RuntimeError, "in time"):
+            self.read(b"", {"timeout_seconds": 1}, stay_open=True, exits=False)
+        self.assertEqual(self.fake.waits[0], 0.1)
+
+    def test_after_an_answer_in_time_claude_gets_at_most_exit_wait_to_exit(self):
+        self.read()
+        self.assertEqual(self.fake.waits, [claude.EXIT_WAIT])  # the provider's time has far more left
+        self.assertFalse(self.fake.killed)
+
     def test_too_much_output_fails(self):
         with mock.patch.object(claude, "MAX_LINE", 100), self.assertRaisesRegex(RuntimeError, "too long"):
             self.read(b"x" * 200 + b"\n" + control_response(claude_usage()))

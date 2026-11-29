@@ -3,9 +3,10 @@
 Source: Claude Code itself, like Codex's app-server. A short-lived `claude` (CLAUDE_ARGS: print mode with
 stream-json input and output, safe mode, no saved session) gets one control request, REQUEST: `get_usage` with
 `skip_behaviors`, Claude Code's structured /usage data, which it describes as being for callers such as a usage
-meter. It is stopped once it answers. Claude Code reads its own sign-in, renews it when needed and asks Anthropic
-itself; this tool never sees a credential. The answer's `rate_limits` is the answer of the endpoint behind Claude
-Code's /usage screen, with the fields parsed here (`limits`, `seven_day_breakdown`, `weekly_scoped_shares` ...).
+meter. Its input is closed once it answers (see usage for the times). Claude Code reads its own sign-in, renews it
+when needed and asks Anthropic itself; this tool never sees a credential. The answer's `rate_limits` is the answer of
+the endpoint behind Claude Code's /usage screen, with the fields parsed here (`limits`, `seven_day_breakdown`,
+`weekly_scoped_shares` ...).
 
 Safeguards: REQUEST is the only thing ever written to Claude Code, and no message is ever sent, so no model turn
 can run and no tokens are used. Safe mode loads none of the user's hooks, plugins, MCP servers or CLAUDE.md. It
@@ -28,7 +29,8 @@ REQUEST_ID = "ai-limits-bar-usage"
 REQUEST = (json.dumps({"type": "control_request", "request_id": REQUEST_ID,
                        "request": {"subtype": "get_usage", "skip_behaviors": True}}) + "\n").encode()
 TIMEOUT = 12  # seconds at most; Claude Code answered in 0.7 s, 1.5 s with its start and exit (Nov 2026)
-EXIT_WAIT = 3  # seconds for Claude Code to exit by itself once its input is closed; then it is killed
+EXIT_WAIT = 3  # seconds at most for Claude Code to exit by itself once its input is closed (see usage); then killed
+EXIT_MARGIN = 0.2  # seconds kept at the end of the provider's time, so the read ends before main stops waiting
 WORKSPACE = "claude-workspace"  # in the cache folder: the empty 0700 working folder of the claude run
 MAX_LINE = 2_000_000   # one message from claude
 MAX_TOTAL = 5_000_000  # everything claude may print during one exchange
@@ -98,7 +100,9 @@ def exchange(read_fd, write_fd, deadline):
 
 def usage(settings):
     """Claude Code's get_usage answer (a dict). NotConfigured without `claude`; RuntimeError without a cache folder
-    (no working folder for it) and for anything but a timely answer."""
+    (no working folder for it) and for anything but a timely answer. Its input is closed once it has answered or at
+    the exchange's deadline (TIMEOUT, less if the provider's time is shorter); it then has up to EXIT_WAIT, within
+    the provider's own time less EXIT_MARGIN (at least 0.1 s), to exit by itself, and is killed otherwise."""
     claude = find_tool("claude")
     if not claude:
         raise NotConfigured("claude not installed")
@@ -106,7 +110,8 @@ def usage(settings):
     if not isinstance(cache, str):
         raise RuntimeError("no cache folder")
     cwd = private_dir(cache, WORKSPACE)
-    deadline = time.monotonic() + min(TIMEOUT, provider_budget(settings))
+    start, budget = time.monotonic(), provider_budget(settings)
+    deadline, provider_end = start + min(TIMEOUT, budget), start + budget
     p = Popen([claude, *CLAUDE_ARGS], stdin=PIPE, stdout=PIPE, stderr=DEVNULL, bufsize=0, env=ENV, cwd=cwd)
     try:
         return exchange(p.stdout.fileno(), p.stdin.fileno(), deadline)
@@ -116,7 +121,8 @@ def usage(settings):
         except OSError:
             pass
         try:
-            p.wait(timeout=max(0.1, min(EXIT_WAIT, deadline - time.monotonic())))
+            # After a timeout the exchange's deadline has passed, but the provider's time may still have seconds left.
+            p.wait(timeout=max(0.1, min(EXIT_WAIT, provider_end - time.monotonic() - EXIT_MARGIN)))
         except TimeoutExpired:
             p.kill()
             p.wait(timeout=5)
