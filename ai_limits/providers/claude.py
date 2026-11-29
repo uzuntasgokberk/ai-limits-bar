@@ -9,9 +9,10 @@ the endpoint behind Claude Code's /usage screen, with the fields parsed here (`l
 `weekly_scoped_shares` ...).
 
 Safeguards: REQUEST is the only thing ever written to Claude Code, and no message is ever sent, so no model turn
-can run and no tokens are used. Safe mode loads none of the user's hooks, plugins, MCP servers or CLAUDE.md. It
-runs with ENV, without stderr, in an empty private folder in the cache folder (WORKSPACE), within the provider's
-time and with capped output. A Claude Code that does not know the request answers with an error and the read fails.
+can run and no tokens are used. Safe mode loads none of the user's own hooks, plugins, MCP servers or CLAUDE.md
+(admin-managed settings and the hooks of managed plugins still apply). It runs with ENV, without stderr, in an empty
+private folder in the cache folder (WORKSPACE), within the provider's time and with capped output. A Claude Code
+that does not know the request answers with an error and the read fails.
 """
 import json
 import math

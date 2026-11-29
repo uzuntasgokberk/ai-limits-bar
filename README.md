@@ -65,7 +65,7 @@ Then, for each provider you want to see, install its tool and sign in. Only the 
 | **GitHub Copilot** | [GitHub CLI](https://cli.github.com/): `brew install gh` | `gh auth login`; the account needs a Copilot plan |
 | **Microsoft Foundry** | [Azure CLI](https://learn.microsoft.com/cli/azure/): `brew install azure-cli` | `az login`, then set `resource_group` in `config.json` (see [Settings](#settings)) |
 
-SwiftBar doesn't use your shell's `PATH`, so `codex`, `gh` and `az` are looked up in `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`, `/usr/bin` and `/bin`. A tool installed somewhere else (for example through nvm) shows as *not set up on this Mac*. Install it with Homebrew, or link it into `~/.local/bin` (`mkdir -p ~/.local/bin && ln -s "$(command -v gh)" ~/.local/bin/gh`); a Node-based tool such as `codex` also needs `node` in one of those folders.
+SwiftBar doesn't use your shell's `PATH`, so `claude`, `codex`, `agy`, `gh` and `az` are looked up in `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`, `/usr/bin` and `/bin`. A tool installed somewhere else (for example through nvm) shows as *not set up on this Mac*. Install it with Homebrew, or link it into `~/.local/bin` (`mkdir -p ~/.local/bin && ln -s "$(command -v gh)" ~/.local/bin/gh`); a Node-based tool such as `codex` also needs `node` in one of those folders.
 
 ## Install
 
@@ -194,6 +194,7 @@ In short:
 
 - Credentials are never refreshed, stored, logged or printed.
 - The provider's own tool does the talking (Claude Code, Codex app-server, GitHub CLI, Azure CLI, the Antigravity server and `agy`); this tool reads no account credential itself.
+- Claude Code runs in safe mode, which turns off your own hooks, plugins, MCP servers, skills and `CLAUDE.md`. Admin-managed (policy) settings and the hooks of managed plugins still apply, so where an organization manages Claude Code, such a hook may run on every read; turning Claude off in **Providers…** stops the reads.
 - The menu never shows your email, username, tenant or subscription id. Foundry's *Details* submenu does list the model deployment names you chose in Azure and the invoice meter names; keep it closed on a screen recording if those are private.
 - No log files are written. Besides `config.json` (created on the first run, rewritten when you turn a provider on or off, choose what the menu bar shows, change the gauge or ring settings, or set Foundry prices), the only files are a few small cache files in `~/Library/Caches/ai-limits-bar/` (folder 0700, files 0600). They hold numbers, times and labels (including those Foundry deployment and meter names), and are overwritten on every read. `menu-bar-image.json` holds the last drawn menu bar strip (the two images and a fingerprint of their values). Foundry's monthly invoice, token and estimated-cost totals are kept there as well (`foundry-history.json`), and the names of the deployments without an Azure estimate, for the prices window (`foundry-deployments.json`, no amounts).
 
