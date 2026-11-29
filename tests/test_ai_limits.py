@@ -2052,6 +2052,14 @@ class RingSpecs(unittest.TestCase):
         return ring.specs(ring_results() if results is None else results,
                           ring.groups(None) if chosen is None else chosen, NOW)
 
+    def test_a_failed_read_marks_the_ring_stale_and_keeps_its_old_values(self):
+        """main keeps the last values with status "unknown" when this run's read failed (or timed out)."""
+        results = [(k, dict(r, status="unknown", time=NOW - 3600) if k == "gemini" else r) for k, r in ring_results()]
+        by_key = {x["key"]: x for x in self.specs(results)}
+        self.assertEqual({k: x["stale"] for k, x in by_key.items()},
+                         {"claude": False, "codex": False, "gemini": True, "copilot": False})
+        self.assertEqual((by_key["gemini"]["right"], by_key["gemini"]["left"]), (12.0, 94.0))
+
     def test_claude_and_codex_arcs_come_from_their_windows(self):
         by_key = {x["key"]: x for x in self.specs()}
         self.assertEqual((by_key["claude"]["right"], by_key["claude"]["left"]), (31.0, 57.0))  # not Weekly Opus 88
@@ -2118,6 +2126,16 @@ class RingDrawing(unittest.TestCase):
         self.assertEqual(ring.inputs((False, None), [dict(self.specs[0], right=None, left=150.0)]),
                          {"gauge": [False, render.icon(None), "–", "n"],
                           "rings": [["2", "Cl", None, None, "", "n", "100", "r"]]})
+
+    def test_a_stale_ring_draws_its_old_values_faded(self):
+        """Old values (the last read failed) get the level "s" instead of their colour; a missing one stays empty."""
+        stale = [dict(self.specs[0], stale=True), dict(self.specs[2], stale=True, right=None)]
+        values = ring.inputs((True, 94.0), stale)
+        self.assertEqual([x[4:] for x in values["rings"]], [["31", "s", "57", "s"], ["", "n", "94", "s"]])
+        self.assertEqual(ring.arguments(values)[-8:], ["2", "Ge", "", "", "", "n", "94", "s"])
+        self.assertIn("level === 's' ? rgb(fg, STALE_ALPHA)", ring.SCRIPT)
+        with self.assertRaises(ValueError):  # the gauge has no faded level
+            ring.arguments(dict(values, gauge=[True, render.icon(94.0), "94%", "s"]))
 
     def test_script_is_fixed_and_values_are_arguments(self):
         argv = ring.arguments(ring.inputs((True, 94.0), self.specs))
@@ -2646,6 +2664,17 @@ class RingMenu(unittest.TestCase):
         tooltip = swiftbar_params(menu_lines(render.menu(self.results, NOW, rings=specs, strip=self.PAIR))[0])
         self.assertIn("Claude 5-hour 31%, weekly – ·", tooltip["tooltip"])
         self.assertIn("Gemini (Claude GPT) 5-hour 3%, weekly 1%", tooltip["tooltip"])
+
+    def test_tooltip_says_when_a_faded_rings_values_were_read(self):
+        read_at = NOW - 3600
+        results = [(k, dict(r, status="unknown", time=read_at) if k in ("codex", "copilot") else r)
+                   for k, r in self.results]
+        specs = ring.specs(results, ring.groups(None), NOW)
+        tooltip = swiftbar_params(menu_lines(render.menu(results, NOW, rings=specs, strip=self.PAIR))[0])["tooltip"]
+        when = render.clock(read_at)
+        self.assertIn(f"Codex 5-hour 82%, weekly 40% (last read {when}) ·", tooltip)
+        self.assertIn(f"Copilot 26% (last read {when})", tooltip)
+        self.assertIn("Claude 5-hour 31%, weekly 57% ·", tooltip)  # read now: no time
 
     def test_anything_but_base64_falls_back_to_the_text_title(self):
         for strip in (("QUJD!", "RUZH"), ("QUJD", None), ("QU JD", "RUZH"), ("QUJD,RUZH", "RUZH"), "QUJD",
@@ -4715,6 +4744,7 @@ class RingOnScreen(unittest.TestCase):
     def test_real_drawing(self):
         specs = ring.specs(ring_results(), ring.groups(None), NOW)
         specs.append(dict(specs[0], key="copilot", right=None, left=None, single=True))
+        specs[1] = dict(specs[1], stale=True)  # faded arcs and mark
         values = ring.inputs((True, 94.0), specs)
         with mock.patch.object(ring, "run", common.run):  # the suite-wide guard is lifted here only
             start = time.monotonic()

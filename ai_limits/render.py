@@ -292,17 +292,20 @@ def _percent_text(p):
 def ring_tooltip(results, rings, now):
     """Tooltip parts with the ring strip, in the menu's order: a provider with a ring gives its 5-hour and weekly
     percentage (one value for a single-limit provider, "–" where there is none), every other provider its summary.
-    rings: ring.specs() dicts."""
+    A ring whose read failed (faded in the strip) adds when its values were read. rings: ring.specs() dicts."""
     by_key = {x["key"]: x for x in rings}
     parts = []
     for k, r in results:
         x = by_key.get(k)
         if x is None:
             parts.append(f"{NAMES.get(k, k)} {summary(r, now)}")
-        elif x.get("single"):
-            parts.append(f"{x['name']} {_percent_text(x['right'])}")
         else:
-            parts.append(f"{x['name']} 5-hour {_percent_text(x['right'])}, weekly {_percent_text(x['left'])}")
+            when = r.get("time") if isinstance(r, dict) else None
+            old = f" (last read {clock(when)})" if x.get("stale") is True and isinstance(when, (int, float)) else ""
+            if x.get("single"):
+                parts.append(f"{x['name']} {_percent_text(x['right'])}{old}")
+            else:
+                parts.append(f"{x['name']} 5-hour {_percent_text(x['right'])}, weekly {_percent_text(x['left'])}{old}")
     return parts
 
 

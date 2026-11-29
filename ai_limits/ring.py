@@ -60,6 +60,8 @@ SCALE = 2
 MAX_WIDTH = 400  # points
 MAX_PNG_BYTES = 96 * 1024
 LEVELS = {None: "n", render.ORANGE: "o", render.RED: "r"}  # render.color(percent) -> argument
+STALE = "s"  # an arc's level when its provider's last read failed: the old value, drawn faded
+ARC_LEVELS = frozenset(LEVELS.values()) | {STALE}
 GAUGE_SYMBOLS = {render.icon(p) for p in (None, 0, 50, 70, 90)}
 _GAUGE_TEXT = re.compile(r"\d{1,3}%|–")
 _VALUE = re.compile(r"|\d{1,3}")
@@ -82,6 +84,7 @@ var RING = RING_D, RING_SPACE = 6, GAUGE_SPACE = 8, PAD = 1;
 var GAUGE_INK = 16.75 / 20;  // the gauge symbol's visible circle in its image (13 pt, large scale: 16.75 of 20)
 var VARIANTS = [{fg: [0.12, 0.12, 0.12], track: 0.28}, {fg: [0.949, 0.949, 0.949], track: 0.3}];  // light, dark bar
 var LEVEL = {o: [0.910, 0.639, 0.239], r: [0.898, 0.282, 0.302]};  // render.ORANGE, render.RED
+var STALE_ALPHA = 0.55;  // an old value (the last read failed): fainter than a current one, above the track
 
 function rgb(c, a) { return $.NSColor.colorWithSRGBRedGreenBlueAlpha(c[0], c[1], c[2], a); }
 
@@ -94,10 +97,11 @@ function arc(cx, cy, start, end, clockwise, color) {
   p.stroke;
 }
 
-function used(value, level, fg, span) {  // -> [degrees, colour] or null
+function used(value, level, fg, span) {  // -> [degrees, colour, current] or null
   if (value === '') return null;
   var v = Math.max(0, Math.min(100, Number(value)));
-  return [span * v / 100, level === 'n' ? rgb(fg, 1) : rgb(LEVEL[level], 1)];
+  var colour = level === 's' ? rgb(fg, STALE_ALPHA) : level === 'n' ? rgb(fg, 1) : rgb(LEVEL[level], 1);
+  return [span * v / 100, colour, level !== 's'];
 }
 
 function loadLogo(path) {
@@ -125,7 +129,7 @@ function drawRing(x, ring, variant) {
     if (right && right[0] > 0) arc(cx, cy, -90 + HALF_GAP, -90 + HALF_GAP + right[0], false, right[1]);
     if (left && left[0] > 0) arc(cx, cy, 270 - HALF_GAP, 270 - HALF_GAP - left[0], true, left[1]);
   }
-  var alpha = (right || left) ? 1 : 0.4;  // no current value: track only, the middle dimmed
+  var alpha = ((right && right[2]) || (left && left[2])) ? 1 : 0.4;  // no current value (none or old): middle dimmed
   var logo = loadLogo(variant.dark ? ring.logoDark : ring.logoLight);
   if (logo) {
     var aspect = logo.size.width / logo.size.height;
@@ -218,9 +222,10 @@ def groups(value):
 
 
 def specs(results, chosen, now):
-    """One ring per shown provider that has one, in the menu's order: {"key", "name", "right", "left"} with the
-    current 5-hour (right) and weekly (left) percentage, or None where there is none (missing, stale, or rows that
-    don't say their window). Rows are picked by their `window` and `group` only, never by label. Foundry (no
+    """One ring per shown provider that has one, in the menu's order: {"key", "name", "right", "left", "single",
+    "stale"} with the current 5-hour (right) and weekly (left) percentage, or None where there is none (missing,
+    past its reset time, or rows that don't say their window). "stale": this run's read failed and the values are
+    the last ones read (main's status "unknown"), so the ring draws them faded. Rows are picked by their `window` and `group` only, never by label. Foundry (no
     percentage) and providers without a section get no ring."""
     out = []
     for key, r in results:
@@ -237,7 +242,8 @@ def specs(results, chosen, now):
                 return render.current_percent(found, now) if found else None
             right, left = pick("5h"), pick("weekly")
         out.append({"key": key, "name": RING_NAMES.get((key, chosen.get(key)), render.NAMES[key]),
-                    "right": right, "left": left, "single": key in SINGLE_LIMIT})
+                    "right": right, "left": left, "single": key in SINGLE_LIMIT,
+                    "stale": r.get("status") == "unknown"})
     return out[:MAX_RINGS]
 
 
@@ -309,8 +315,11 @@ def inputs(gauge, rings):
     out = {"gauge": [bool(shown), render.icon(percent), text, _level(percent)], "rings": []}
     for spec in rings[:MAX_RINGS]:
         light, dark = logos(spec["key"])
+
+        def level(percent):
+            return STALE if spec.get("stale") is True and percent is not None else _level(percent)
         out["rings"].append(["1" if spec.get("single") else "2", INITIALS[spec["key"]], light, dark,
-                             _value(spec["right"]), _level(spec["right"]), _value(spec["left"]), _level(spec["left"])])
+                             _value(spec["right"]), level(spec["right"]), _value(spec["left"]), level(spec["left"])])
     return out
 
 
@@ -333,7 +342,7 @@ def arguments(values):
                                      or not _LOGO_NAME.fullmatch(os.path.basename(logo[0]))):
                 raise ValueError("bad logo path")
         for value, lvl in ((right, right_level), (left, left_level)):
-            if not _VALUE.fullmatch(value) or (value and int(value) > 100) or lvl not in LEVELS.values():
+            if not _VALUE.fullmatch(value) or (value and int(value) > 100) or lvl not in ARC_LEVELS:
                 raise ValueError("bad arc")
         argv += [shape, initials, light[0] if light else "", dark[0] if dark else "", right, right_level, left,
                  left_level]
