@@ -13,6 +13,7 @@ runs with ENV, without stderr, in an empty private folder in the cache folder (W
 time and with capped output. A Claude Code that does not know the request answers with an error and the read fails.
 """
 import json
+import math
 import os
 import select
 import time
@@ -36,6 +37,8 @@ LEGACY = {"five_hour": "5-hour", "seven_day": "Weekly", "seven_day_opus": "Weekl
           "seven_day_sonnet": "Weekly Sonnet", "seven_day_fable": "Weekly Fable"}
 # The row's machine-readable window (common.row): only the account's 5-hour and weekly limits, not model-specific ones.
 WINDOW = {"session": "5h", "weekly_all": "weekly", "five_hour": "5h", "seven_day": "weekly"}
+MAX_ITEMS = 12  # entries looked at in each list of the answer (rows of the older shape): render.normalize keeps 12
+MAX_KIND = 40  # characters of an unknown kind or key that are made into a label
 
 
 def _left(deadline):
@@ -120,67 +123,95 @@ def usage(settings):
         p.stdout.close()
 
 
+def _number(x):
+    """A finite float for an int or float that is not a bool; anything else (text, a list, NaN, an integer too large
+    for a float) -> None."""
+    if isinstance(x, bool) or not isinstance(x, (int, float)):
+        return None
+    try:
+        x = float(x)
+    except OverflowError:
+        return None
+    return x if math.isfinite(x) else None
+
+
 def _model_name(limit):
+    """The first non-empty text of the scope's model display_name, model id and surface, without "Claude " and cut
+    to 20 characters; None without one."""
     scope = limit.get("scope") if isinstance(limit.get("scope"), dict) else {}
     model = scope.get("model") if isinstance(scope.get("model"), dict) else {}
-    name = model.get("display_name") or model.get("id") or scope.get("surface")
-    return str(name).replace("Claude ", "")[:20] if name else None
+    name = next((x for x in (model.get("display_name"), model.get("id"), scope.get("surface"))
+                 if isinstance(x, str) and x), None)
+    return name.replace("Claude ", "")[:20] if name else None
 
 
 def rows_from_limits(limits):
     """Current shape (Nov 2026): limits = [{kind: session|weekly_all|weekly_scoped, percent, resets_at,
     scope: {model: {display_name}}}]. weekly_scoped is a model-specific weekly limit (e.g. Opus); it is only
-    present for accounts that have one, so nothing is shown otherwise."""
+    present for accounts that have one, so nothing is shown otherwise. Only the first MAX_ITEMS entries are looked
+    at; one whose percent is not a number (see _number) is skipped, and a kind that is not text counts as none."""
     rows = []
-    for limit in limits if isinstance(limits, list) else []:
-        if not isinstance(limit, dict) or limit.get("percent") is None:
+    for limit in limits[:MAX_ITEMS] if isinstance(limits, list) else []:
+        percent = _number(limit.get("percent")) if isinstance(limit, dict) else None
+        if percent is None:
             continue
-        kind = limit.get("kind")
+        kind = limit.get("kind") if isinstance(limit.get("kind"), str) else None
         if kind in KIND:
             label = KIND[kind]
         elif kind == "weekly_scoped":
             label = f"Weekly {_model_name(limit) or 'model'}"
         else:
-            label = str(kind or "Limit").replace("_", " ").capitalize()
-        rows.append(row(label, percent=float(limit["percent"]), resets=to_epoch(limit.get("resets_at")),
-                        window=WINDOW.get(kind) if isinstance(kind, str) else None))
+            label = (kind or "Limit")[:MAX_KIND].replace("_", " ").capitalize()
+        rows.append(row(label, percent=percent, resets=to_epoch(limit.get("resets_at")), window=WINDOW.get(kind)))
     return rows
 
 
 def _legacy_rows(d):
-    """Older shape: five_hour / seven_day / seven_day_<model> = {utilization, resets_at}."""
+    """Older shape: five_hour / seven_day / seven_day_<model> = {utilization, resets_at}. At most MAX_ITEMS rows; an
+    entry whose key is not text or whose utilization is not a number (see _number) is skipped."""
     rows = []
     for key, value in d.items():
-        if isinstance(value, dict) and value.get("utilization") is not None:
-            label = LEGACY.get(key) or key.replace("seven_day_", "Weekly ").replace("_", " ").capitalize()[:24]
-            rows.append(row(label, percent=float(value["utilization"]), resets=to_epoch(value.get("resets_at")),
-                            window=WINDOW.get(key)))
+        percent = _number(value.get("utilization")) if isinstance(key, str) and isinstance(value, dict) else None
+        if percent is None:
+            continue
+        label = LEGACY.get(key) or key[:MAX_KIND].replace("seven_day_", "Weekly ").replace("_", " ").capitalize()[:24]
+        rows.append(row(label, percent=percent, resets=to_epoch(value.get("resets_at")), window=WINDOW.get(key)))
+        if len(rows) == MAX_ITEMS:
+            break
     order = {"5-hour": 0, "Weekly": 1}
     rows.sort(key=lambda x: order.get(x["label"], 2))
     return rows
 
 
 def breakdown(data):
-    """Where this week's usage came from: Claude Code, chats, Cowork, other (percent of the weekly limit)."""
+    """Where this week's usage came from: Claude Code, chats, Cowork, other (percent of the weekly limit). Only the
+    first MAX_ITEMS items are looked at; one whose percent_of_limit is not a number (see _number) is skipped, and
+    one without a display_name or key that is text is named "?"."""
     items = data.get("rows") if isinstance(data, dict) else None
     parts = []
-    for x in items if isinstance(items, list) else []:
-        if isinstance(x, dict) and x.get("percent_of_limit") is not None:
-            parts.append(f"{str(x.get('display_name') or x.get('key') or '?')[:20]} {x['percent_of_limit']}%")
+    for x in items[:MAX_ITEMS] if isinstance(items, list) else []:
+        percent = _number(x.get("percent_of_limit")) if isinstance(x, dict) else None
+        if percent is not None:
+            name = next((n for n in (x.get("display_name"), x.get("key")) if isinstance(n, str) and n), "?")
+            parts.append(f"{name[:20]} {percent:g}%")
     return ["This week by surface (% of limit): " + ", ".join(parts)] if parts else []
 
 
 def shares(items, limits):
-    """A model-specific limit's share of the weekly limit (e.g. Opus: 40% of the weekly limit)."""
+    """A model-specific limit's share of the weekly limit (e.g. Opus: 40% of the weekly limit). Only the first
+    MAX_ITEMS items are looked at; one whose allowance is not a number (see _number) is skipped, and a used share
+    that is not a number shows as "?"."""
     out = []
-    for s in items if isinstance(items, list) else []:
-        if not isinstance(s, dict) or s.get("allowance_percent_of_weekly") is None:
+    for s in items[:MAX_ITEMS] if isinstance(items, list) else []:
+        allowance = _number(s.get("allowance_percent_of_weekly")) if isinstance(s, dict) else None
+        if allowance is None:
             continue
+        used = _number(s.get("used_percent_of_weekly"))
+        used_text = "?" if used is None else f"{used:g}"
         i = s.get("limit_index")
         limit = limits[i] if isinstance(limits, list) and isinstance(i, int) and 0 <= i < len(limits) else {}
         name = _model_name(limit) if isinstance(limit, dict) else None
-        out.append(f"{name or 'Model'} share: {s['allowance_percent_of_weekly']}% of the weekly limit, "
-                   f"{s.get('used_percent_of_weekly', '?')}% used")
+        out.append(f"{name or 'Model'} share: {allowance:g}% of the weekly limit, {used_text}% used")
     return out
 
 

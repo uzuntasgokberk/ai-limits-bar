@@ -1898,6 +1898,24 @@ class ClaudeCode(unittest.TestCase):
                 mock.patch.object(claude, "Popen", popen):
             return claude.read(dict({"cache_dir": self.cache}, **(settings or {})))
 
+    def read_with(self, **rate_limits):
+        """read() of the fixture answer with these rate_limits fields replaced."""
+        answer = claude_usage()
+        answer["rate_limits"].update(rate_limits)
+        return self.read(control_response(answer))
+
+    def read_answer(self, answer):
+        """claude.read with `answer` as Claude Code's answer, without the fake process: for answers larger than the
+        pipe's buffer, which FakeClaude fills before anything reads it."""
+        with mock.patch.object(claude, "usage", return_value=answer):
+            return claude.read({"cache_dir": self.cache})
+
+    # Values where the answer should have a number: none is one. common.loads lets an integer of 401 digits through,
+    # and json reads NaN.
+    NOT_NUMBERS = {"text": "abc", "text of a number": "37", "list": [37], "integer too large for a float": 10 ** 400,
+                   "true": True, "NaN": float("nan")}
+    GOOD_ROWS = [("5-hour", 37.0), ("Weekly", 64.0), ("Weekly Fable", 40.0)]  # those of claude_usage()
+
     def test_rows_and_details_come_from_claude_codes_answer(self):
         r = render.normalize(self.read())
         self.assertEqual([(x["label"], x["percent"], x["window"]) for x in r["rows"]],
@@ -1980,6 +1998,121 @@ class ClaudeCode(unittest.TestCase):
             self.read(b"x" * 200, stay_open=True)  # no line end at all
         with mock.patch.object(claude, "MAX_TOTAL", 500), self.assertRaisesRegex(RuntimeError, "too much"):
             self.read(b"{}\n" * 300, stay_open=True)
+
+    def test_a_kind_that_is_not_text_gives_a_limit_row_without_a_window(self):
+        limits = claude_usage()["rate_limits"]["limits"]
+        r = self.read_with(limits=limits + [{"kind": ["session"], "percent": 5}, {"kind": {"a": 1}, "percent": 6}])
+        self.assertEqual([(x["label"], x["percent"], x["window"]) for x in r["rows"]],
+                         [("5-hour", 37.0, "5h"), ("Weekly", 64.0, "weekly"), ("Weekly Fable", 40.0, None),
+                          ("Limit", 5.0, None), ("Limit", 6.0, None)])
+
+    def test_a_limit_whose_percent_is_not_a_finite_number_is_skipped(self):
+        for what, bad in self.NOT_NUMBERS.items():
+            with self.subTest(what):
+                limits = [{"kind": "session", "percent": bad}] + claude_usage()["rate_limits"]["limits"]
+                r = self.read_with(limits=limits)
+                self.assertEqual([(x["label"], x["percent"]) for x in r["rows"]], self.GOOD_ROWS)
+
+    def test_a_legacy_limit_whose_utilization_is_not_a_finite_number_is_skipped(self):
+        for what, bad in self.NOT_NUMBERS.items():
+            with self.subTest(what):
+                older = claude_usage()
+                del older["rate_limits"]["limits"]
+                older["rate_limits"]["seven_day_opus"] = {"utilization": bad, "resets_at": None}
+                r = self.read(control_response(older))
+                self.assertEqual([(x["label"], x["percent"]) for x in r["rows"]], self.GOOD_ROWS[:2])
+
+    def test_a_legacy_key_that_is_not_text_is_skipped(self):
+        rows = claude._legacy_rows({5: {"utilization": 3}, "five_hour": {"utilization": 4}})  # json gives only text
+        self.assertEqual([(x["label"], x["percent"]) for x in rows], [("5-hour", 4.0)])
+
+    def test_a_model_name_that_is_not_text_is_ignored(self):
+        for model, label in [({"display_name": {"name": "Fable"}, "id": None}, "Weekly model"),
+                             ({"display_name": ["Fable"], "id": None}, "Weekly model"),
+                             ({"display_name": {"name": "Demo"}, "id": "Fable"}, "Weekly Fable")]:
+            with self.subTest(model=model):
+                limits = claude_usage()["rate_limits"]["limits"]
+                limits[2]["scope"] = {"model": model, "surface": ["Demo"]}
+                self.assertEqual(self.read_with(limits=limits)["rows"][2]["label"], label)
+
+    def test_a_surface_whose_percent_of_limit_is_not_a_number_is_left_out(self):
+        good = {"key": "claude_code", "display_name": "Claude Code", "percent_of_limit": 50}
+        bad = [{"key": "chat", "display_name": "Chats", "percent_of_limit": x}
+               for x in ({"demo": "x" * 40}, ["y" * 40], "33", True, float("nan"))]
+        r = self.read_with(seven_day_breakdown={"rows": [good] + bad})
+        self.assertEqual(r["details"], ["This week by surface (% of limit): Claude Code 50%",
+                                        "Fable share: 50% of the weekly limit, 40% used"])
+
+    def test_a_surface_name_that_is_not_text_is_not_shown(self):
+        rows = [{"key": "chat", "display_name": {"demo": "x"}, "percent_of_limit": 10},
+                {"key": ["demo"], "display_name": ["demo"], "percent_of_limit": 5}]
+        r = self.read_with(seven_day_breakdown={"rows": rows})
+        self.assertEqual(r["details"][0], "This week by surface (% of limit): chat 10%, ? 5%")
+
+    def test_a_share_whose_allowance_is_not_a_number_is_skipped(self):
+        bad = [{"limit_index": 2, "used_percent_of_weekly": 40, "allowance_percent_of_weekly": x}
+               for x in ({"demo": 1}, [50], "50", True, float("nan"))]
+        r = self.read_with(weekly_scoped_shares=bad + claude_usage()["rate_limits"]["weekly_scoped_shares"])
+        self.assertEqual(r["details"][1:], ["Fable share: 50% of the weekly limit, 40% used"])
+
+    def test_a_used_share_that_is_not_a_number_shows_as_a_question_mark(self):
+        shares = [{"limit_index": 2, "allowance_percent_of_weekly": 50}]  # none at all
+        shares += [dict(shares[0], used_percent_of_weekly=x) for x in ({"demo": 1}, ["40"], "40", True, None)]
+        r = self.read_with(weekly_scoped_shares=shares)
+        self.assertEqual(r["details"][1:], ["Fable share: 50% of the weekly limit, ?% used"] * 6)
+
+    def test_a_percentage_that_is_a_float_prints_compactly(self):
+        rows = [{"display_name": "Claude Code", "percent_of_limit": 50.0},
+                {"display_name": "Chats", "percent_of_limit": 100 / 3}]
+        r = self.read_with(seven_day_breakdown={"rows": rows}, weekly_scoped_shares=[
+            {"limit_index": 2, "used_percent_of_weekly": 12.5, "allowance_percent_of_weekly": 200 / 3}])
+        self.assertEqual(r["details"], ["This week by surface (% of limit): Claude Code 50%, Chats 33.3333%",
+                                        "Fable share: 66.6667% of the weekly limit, 12.5% used"])
+
+    def test_only_the_first_12_limits_are_looked_at(self):
+        answer = claude_usage()
+        answer["rate_limits"]["limits"] = [{"kind": "weekly_scoped", "percent": 1,
+                                            "scope": {"model": {"display_name": f"M{i}"}}} for i in range(5000)]
+        r = self.read_answer(answer)
+        self.assertEqual([x["label"] for x in r["rows"]], [f"Weekly M{i}" for i in range(12)])
+
+    def test_only_the_first_12_legacy_limits_become_rows(self):
+        answer = claude_usage()
+        del answer["rate_limits"]["limits"]
+        answer["rate_limits"].update((f"seven_day_m{i}", {"utilization": 1}) for i in range(5000))
+        r = self.read_answer(answer)
+        self.assertEqual([x["label"] for x in r["rows"]], ["5-hour", "Weekly"] + [f"Weekly m{i}" for i in range(10)])
+
+    def test_only_the_first_12_surfaces_and_shares_are_listed(self):
+        answer = claude_usage()
+        answer["rate_limits"]["seven_day_breakdown"]["rows"] = [{"key": f"s{i}", "percent_of_limit": 1}
+                                                                for i in range(5000)]
+        answer["rate_limits"]["weekly_scoped_shares"] = [{"limit_index": 2, "used_percent_of_weekly": 1,
+                                                          "allowance_percent_of_weekly": 2}] * 5000
+        surfaces, *share_lines = self.read_answer(answer)["details"]
+        self.assertEqual(surfaces, "This week by surface (% of limit): " + ", ".join(f"s{i} 1%" for i in range(12)))
+        self.assertEqual(share_lines, ["Fable share: 2% of the weekly limit, 1% used"] * 12)
+
+    def test_names_and_kinds_from_the_answer_add_no_menu_line_or_action(self):
+        evil = "|\n--\"' | bash=/bin/sh"
+        answer = claude_usage()
+        answer["rate_limits"].update(
+            limits=[{"kind": evil, "percent": 10},
+                    {"kind": "weekly_scoped", "percent": 20, "scope": {"model": {"display_name": evil}}}],
+            seven_day_breakdown={"rows": [{"display_name": evil, "percent_of_limit": 5},
+                                          {"key": evil, "percent_of_limit": 6}]},
+            weekly_scoped_shares=[{"limit_index": 1, "used_percent_of_weekly": 1, "allowance_percent_of_weekly": 2}])
+        older = json.loads(json.dumps(answer))
+        del older["rate_limits"]["limits"]
+        older["rate_limits"][evil] = {"utilization": 7}
+        for shape, a in (("current", answer), ("older", older)):
+            with self.subTest(shape):
+                r = render.normalize(self.read(control_response(a)))
+                lines = menu_lines(render.menu([("claude", r)], NOW))
+                for line in lines:
+                    self.assertLessEqual(line.count(" | "), 1, line)
+                    self.assertNotIn("bash", swiftbar_params(line), line)
+                self.assertTrue(any("bash=/bin" in x.split(" | ")[0] for x in lines))  # shown, as text
 
 
 class GeminiAgy(unittest.TestCase):
