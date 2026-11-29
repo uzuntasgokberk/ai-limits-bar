@@ -71,7 +71,7 @@ def provider_guard(where):
 # Every way a provider module reaches the outside, as bound in that module (tests that need one patch it themselves,
 # and the guard is back when their patch ends). common's own functions stay real: the loopback tests use them.
 GUARDED_CALLS = [(claude, "run"), (claude, "https_json"), (codex, "find_tool"), (copilot, "run"),
-                 (copilot, "find_tool"), (foundry, "run"), (foundry, "find_tool"), (gemini, "https_json"),
+                 (copilot, "find_tool"), (foundry, "run"), (foundry, "find_tool"),
                  (gemini, "localhost_json"), (gemini, "run"), (gemini, "find_tool"),  # gemini: agy
                  (panel, "run"),  # panel.run: a real window
                  (ring, "run")]  # ring.run: osascript drawing the menu bar strip
@@ -80,14 +80,13 @@ _GUARD_HOME = tempfile.TemporaryDirectory()
 
 def setUpModule():
     """The suite-wide guard against real provider reads (see the module docstring). The home-folder paths the
-    providers read without a tool (Antigravity's hub files, the Gemini CLI and Codex session files) point into an
-    empty temporary folder."""
+    providers read without a tool (Antigravity's hub files and Codex session files) point into an empty temporary
+    folder."""
     for module, name in GUARDED_CALLS:
         mock.patch.object(module, name, provider_guard(f"{module.__name__}.{name}")).start()
     empty = _GUARD_HOME.name
     for module, name, path in [(gemini, "ANTIGRAVITY_DIR", os.path.join(empty, "antigravity")),
                                (gemini, "HUB", os.path.join(empty, "antigravity", "daemon", "hub_*.json")),
-                               (gemini, "CLI_CREDENTIALS", os.path.join(empty, "oauth_creds.json")),
                                (codex, "SESSIONS", os.path.join(empty, "sessions")),
                                (ring, "LOGO_DIR", os.path.join(empty, "logos"))]:
         mock.patch.object(module, name, path).start()
@@ -1122,25 +1121,19 @@ class Providers(unittest.TestCase):
             with mock.patch("os.getuid", return_value=os.getuid() + 1):
                 self.assertIsNone(gemini.hub())  # owned by someone else
 
-    def test_gemini_falls_back_when_antigravity_fails(self):
-        cli_rows = [row("demo-pro", percent=31.0)]
+    def test_gemini_says_antigravity_did_not_answer_when_it_fails_and_agy_has_nothing(self):
         with mock.patch.object(gemini, "hub", return_value=(1234, "demo-csrf-token")), \
-                mock.patch.object(gemini, "antigravity", side_effect=RuntimeError("request failed")):
-            with mock.patch.object(gemini, "_gemini_cli", return_value=cli_rows):
-                r = gemini.read({})
-            self.assertEqual(r["details"], ["Source: Gemini CLI"])
-            self.assertEqual(r["rows"], cli_rows)
-            with mock.patch.object(gemini, "_gemini_cli", return_value=None):
-                with self.assertRaisesRegex(common.Unavailable, "Antigravity did not answer"):
-                    gemini.read({})
+                mock.patch.object(gemini, "antigravity", side_effect=RuntimeError("request failed")), \
+                self.assertRaisesRegex(common.Unavailable, "Antigravity did not answer"):
+            gemini.read({})
 
-    def test_gemini_cli_buckets(self):
-        rows = gemini.quota_rows({"buckets": [
-            {"modelId": "gemini-demo-pro", "tokenType": "REQUESTS", "remainingFraction": 0.38,
-             "resetTime": "2031-05-28T08:00:00Z"},
-            {"modelId": "gemini-demo-fast", "remainingFraction": 0.87}, {"modelId": "x"}, "bad"]})
-        self.assertEqual([x["label"] for x in rows], ["demo-pro", "demo-fast"])
-        self.assertEqual(gemini.quota_rows(None), [])
+    def test_gemini_never_reads_a_google_token_or_sends_a_request_itself(self):
+        """Both sources sign in on their own: the module has no HTTPS client and no credentials path (the old Gemini
+        CLI fallback read ~/.gemini/oauth_creds.json and sent its token to Google)."""
+        for name in ("https_json", "CLI_CREDENTIALS", "CODE_ASSIST", "_gemini_cli"):
+            self.assertFalse(hasattr(gemini, name), name)
+        with open(gemini.__file__, encoding="utf-8") as f:
+            self.assertNotIn("oauth_creds", f.read())
 
     def test_copilot_parse(self):
         r = copilot.parse({"token_based_billing": True, "quota_reset_date_utc": "2032-02-01T00:00:00.000Z",
@@ -1284,31 +1277,6 @@ class Providers(unittest.TestCase):
                         f.write(text)
                     os.utime(newest, (NOW, NOW))
                     self.assertEqual(gemini.hub(), (1111, "abcdefgh12"))  # the newest file is skipped
-
-    def test_gemini_cli_credentials_with_too_long_an_integer_are_ignored_like_ones_that_are_not_json(self):
-        creds = '{"access_token": "demo-token", "expiry_date": 4102444800000, "demoCount": %s}'
-        calls = []
-
-        def fake_https(url, headers, timeout=10, body=None):
-            calls.append(url)
-            return {"buckets": [{"modelId": "gemini-demo", "remainingFraction": 0.5}]}
-        with tempfile.TemporaryDirectory() as d:
-            path = os.path.join(d, "oauth_creds.json")
-            with mock.patch.object(gemini, "CLI_CREDENTIALS", path), \
-                    mock.patch.object(gemini, "https_json", fake_https):
-                with open(path, "w") as f:
-                    f.write(creds % 7)
-                self.assertEqual([x["label"] for x in gemini._gemini_cli()], ["demo"])
-                self.assertEqual(len(calls), 2)
-                calls.clear()
-                for what, text in [("not JSON", "{not json")] + [(f"{len(x)} digits", creds % x) for x in long_ints()]:
-                    with self.subTest(what):
-                        with open(path, "w") as f:
-                            f.write(text)
-                        start = time.monotonic()
-                        self.assertIsNone(gemini._gemini_cli())
-                        self.assertLess(time.monotonic() - start, 1.0)
-        self.assertEqual(calls, [])  # the token never went out
 
 
 def gemini_summary():
@@ -1706,18 +1674,15 @@ class GeminiQuotaSummary(unittest.TestCase):
         rows, details, _ = self.read(gemini_summary(), {"userStatus": "odd"})
         self.assertEqual(([x["label"] for x in rows], details), (SUMMARY_LABELS, []))
 
-    def test_both_requests_failing_falls_back_to_the_gemini_cli(self):
-        """Assumed shape, not observed: both local requests fail; read() then tries the Gemini CLI, as before."""
-        cli_rows = [row("demo-pro", percent=31.0)]
-
+    def test_both_requests_failing_is_unavailable_without_agy(self):
+        """Assumed shape, not observed: both local requests fail and there is no agy to ask."""
         def fail(*args, **kwargs):
             raise RuntimeError("request failed")
 
         with mock.patch.object(gemini, "hub", return_value=(1234, "demo-csrf-token")), \
                 mock.patch.object(gemini, "localhost_json", fail), \
-                mock.patch.object(gemini, "_gemini_cli", return_value=cli_rows):
-            r = gemini.read({})
-        self.assertEqual((r["rows"], r["details"]), (cli_rows, ["Source: Gemini CLI"]))
+                self.assertRaisesRegex(common.Unavailable, "Antigravity did not answer"):
+            gemini.read({})
 
     def test_read_returns_the_summary_rows(self):
         def fake(port, path, headers, body, timeout=8):
@@ -1844,8 +1809,7 @@ class GeminiAgy(unittest.TestCase):
 
     def read(self, settings=None, **fake):
         with mock.patch.object(gemini, "find_tool", lambda name: self.agy if name == "agy" else None), \
-                mock.patch.object(gemini, "run", self.fake_run(**fake)), \
-                mock.patch.object(gemini, "_gemini_cli", return_value=None):
+                mock.patch.object(gemini, "run", self.fake_run(**fake)):
             return gemini.read(dict({"cache_dir": self.cache}, **(settings or {})))
 
     def test_rows_and_labels_match_the_local_summary(self):
@@ -1928,14 +1892,13 @@ class GeminiAgy(unittest.TestCase):
             with self.subTest(out=out[:20]), \
                     mock.patch.object(gemini, "find_tool", lambda name: self.agy), \
                     mock.patch.object(gemini, "run", run), \
-                    mock.patch.object(gemini, "_gemini_cli", return_value=None), \
                     self.assertRaises(common.NotConfigured):
                 gemini.read({"cache_dir": self.cache})
 
     def test_turned_off_in_settings_or_without_a_cache_folder(self):
         with self.assertRaises(common.NotConfigured):
             self.read({"agy": False})
-        with mock.patch.object(gemini, "_gemini_cli", return_value=None), self.assertRaises(common.NotConfigured):
+        with self.assertRaises(common.NotConfigured):
             gemini.read({})  # no cache folder: no working folder for agy, so agy is not looked for
         self.assertEqual(self.calls, [])
 
@@ -3551,7 +3514,7 @@ class ProviderGuard(unittest.TestCase):
             with self.assertRaisesRegex(RealProviderRead, where):
                 provider.read(settings)
         with self.assertRaises(common.NotConfigured):
-            gemini.read({})  # no hub file and no Gemini CLI sign-in in the empty guard folder: nothing real is read
+            gemini.read({})  # no hub file in the empty guard folder and no cache folder for agy: nothing real is read
         with tempfile.TemporaryDirectory() as d, self.assertRaisesRegex(RealProviderRead, "gemini.find_tool"):
             gemini.read({"cache_dir": d})  # with a cache folder, as main passes one, agy is looked for: guarded
         self.assertTrue(gemini.HUB.startswith(_GUARD_HOME.name))

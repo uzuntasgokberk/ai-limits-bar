@@ -1,4 +1,4 @@
-"""Gemini: Antigravity (`agy` CLI or the Antigravity app) usage limits; Gemini CLI as a fallback.
+"""Gemini: Antigravity usage limits, from the Antigravity app or its `agy` CLI.
 
 Primary source: the running Antigravity language server. It writes its local port and a CSRF token to
 `~/.gemini/antigravity/daemon/hub_<port>.json` (mode 0600). This module only asks 127.0.0.1, with two read
@@ -9,8 +9,8 @@ numbers from Google itself):
 - `GetUserStatus`: the plan line; and, when the summary is missing, fails or has no usable value (an older
   Antigravity, an account without it), each model's `quotaInfo` as before: models sharing one pool are one line.
 Each request has its own try, so a failed summary never costs the per-model rows.
-When Antigravity is not running (or neither request gives rows), the `agy` CLI is asked next, then the Gemini CLI
-fallback, then the last values are shown with a note.
+When Antigravity is not running (or neither request gives rows), the `agy` CLI is asked next; without an answer
+the last values are shown with a note.
 
 Second source: Antigravity's CLI, `agy -p "/usage" --output-format json` (AGY_ARGS, a fixed argument list). agy
 signs in to Google with its own session, so this works while the Antigravity app is closed, like Codex's
@@ -24,8 +24,7 @@ turn, no tokens), and an answer that shows a model turn turns this source off un
 plan mode, its sandbox, its own 8-second limit and its log sent to /dev/null. `"agy": false` in the Gemini
 entry of config.json turns this source off.
 
-Fallback: Gemini CLI (`~/.gemini/oauth_creds.json`, Code Assist quota endpoint), only while its saved token
-is still valid. The token is never refreshed; an expired one is silently skipped.
+No Google credential is read here: both sources sign in to Google on their own.
 """
 import glob
 import itertools
@@ -36,8 +35,8 @@ import stat
 import time
 import unicodedata
 
-from ai_limits.common import (NotConfigured, SessionExpired, Unavailable, find_tool, https_json, loads, localhost_json,
-                              read_json, result, row, run, to_epoch, write_private_json)
+from ai_limits.common import (NotConfigured, Unavailable, find_tool, loads, localhost_json, read_json, result, row, run,
+                              to_epoch, write_private_json)
 
 ANTIGRAVITY_DIR = os.path.expanduser("~/.gemini/antigravity")
 HUB = os.path.join(ANTIGRAVITY_DIR, "daemon", "hub_*.json")
@@ -66,8 +65,6 @@ AGY_OFF_FILE = "gemini-agy-off.json"  # in the cache folder: agy is not run agai
 AGY_MAX_OUTPUT = 1_000_000  # characters
 DEFAULT_BUDGET = 15  # seconds: main's default provider timeout, when settings give none
 TEXT_MAX = 200  # the first characters of a displayName, bucketId, window or resetTime (labels take 30, KIND 16)
-CODE_ASSIST = "https://cloudcode-pa.googleapis.com/v1internal"
-CLI_CREDENTIALS = os.path.expanduser("~/.gemini/oauth_creds.json")
 CSRF = re.compile(r"[A-Za-z0-9_.:-]{8,200}")
 
 
@@ -265,7 +262,7 @@ def _within(deadline, seconds):
 def antigravity(port, csrf, deadline=None):
     """-> (rows, details). The quota summary's rows when it has any (GetUserStatus then adds only the plan line);
     otherwise GetUserStatus's per-model rows, exactly as before. Raises only when GetUserStatus is needed for the
-    rows and fails, so read() can try agy and the Gemini CLI. No request outlasts `deadline`."""
+    rows and fails, so read() can try agy. No request outlasts `deadline`."""
     try:
         summary = summary_rows(_post(port, csrf, SUMMARY_PATH, {}, timeout=_within(deadline, SUMMARY_TIMEOUT)))
     except Exception:
@@ -382,43 +379,6 @@ def _budget(settings):
     return min(max(float(t), 1.0), 120.0) - 0.5
 
 
-def _gemini_cli():
-    """Gemini CLI fallback, only while the saved token is valid; otherwise None (no refresh)."""
-    try:
-        with open(CLI_CREDENTIALS, encoding="utf-8") as f:
-            k = loads(f.read()) or {}
-    except (OSError, ValueError):
-        return None
-    token, expires = k.get("access_token"), k.get("expiry_date")
-    if not token or not expires or float(expires) / 1000 < time.time():
-        return None
-    headers = {"Authorization": f"Bearer {token}"}
-    load = https_json(f"{CODE_ASSIST}:loadCodeAssist", headers,
-                      body={"metadata": {"ideType": "IDE_UNSPECIFIED", "platform": "PLATFORM_UNSPECIFIED",
-                                         "pluginType": "GEMINI"}})
-    project = load.get("cloudaicompanionProject")
-    if isinstance(project, dict):
-        project = project.get("id")
-    quota = https_json(f"{CODE_ASSIST}:retrieveUserQuota", headers, body={"project": project} if project else {})
-    del token, headers
-    return quota_rows(quota)
-
-
-def quota_rows(quota):
-    """Gemini CLI: buckets = [{modelId, tokenType, remainingFraction, resetTime}] -> used-percent rows."""
-    rows = []
-    for b in (quota.get("buckets") if isinstance(quota, dict) else None) or []:
-        if not isinstance(b, dict) or b.get("remainingFraction") is None:
-            continue
-        label = str(b.get("modelId") or "model").replace("gemini-", "")[:14]
-        if b.get("tokenType") and b["tokenType"] != "REQUESTS":
-            label = f"{label} {str(b['tokenType']).lower()[:6]}"
-        rows.append(row(label, percent=max(0.0, min(100.0, (1 - float(b["remainingFraction"])) * 100)),
-                        resets=to_epoch(b.get("resetTime"))))
-    rows.sort(key=lambda x: -(x["percent"] or 0))
-    return rows
-
-
 def read(settings):
     deadline = time.monotonic() + _budget(settings)
     server = hub()
@@ -426,24 +386,18 @@ def read(settings):
         try:
             rows, details = antigravity(*server, deadline=deadline)
         except Exception:
-            rows = None  # the server did not answer usefully: try agy and the Gemini CLI instead
+            rows = None  # the server did not answer usefully: try agy instead
         if rows:
             return result("GEMINI", rows=rows[:8], details=details + ["Source: Antigravity"])
     try:
         answer = _agy(settings, deadline)
     except Exception:
-        answer = None  # agy failed, timed out or gave text that is not its JSON: try the Gemini CLI
+        answer = None  # agy failed, timed out or gave text that is not its JSON
     if answer:
         rows, details = answer
         return result("GEMINI", rows=rows[:8], details=details + ["Source: Antigravity CLI (agy)"])
-    try:
-        rows = _gemini_cli()
-    except SessionExpired:
-        rows = None
-    if rows:
-        return result("GEMINI", rows=rows[:8], details=["Source: Gemini CLI"])
     if server:
         raise Unavailable("Antigravity did not answer")
     if os.path.isdir(ANTIGRAVITY_DIR):
         raise Unavailable("Antigravity not running")
-    raise NotConfigured("neither Antigravity nor Gemini CLI is set up")
+    raise NotConfigured("Antigravity is not set up")
