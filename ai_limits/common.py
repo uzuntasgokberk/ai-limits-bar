@@ -109,16 +109,22 @@ def run(argv, timeout, cwd=None):
 
 
 def private_dir(parent, name):
-    """`parent/name`, an empty-to-start private working folder for a child tool, created if needed; OSError when
-    `parent` is a symlink or the folder is not a real folder of this user's own. Made 0700 every time."""
+    """`parent/name`, the empty private working folder of a child tool. `parent` is created if needed and made 0700,
+    as in write_private_json; the folder is created if needed and made 0700 every time. OSError when `parent` is a
+    symlink, when the folder is not a real folder of this user's own, or when it is not empty (nothing in it is
+    deleted)."""
     if os.path.islink(parent):
         raise OSError("parent folder is a symlink")
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    os.chmod(parent, 0o700, follow_symlinks=False)
     path = os.path.join(parent, name)
     os.makedirs(path, mode=0o700, exist_ok=True)
     st = os.lstat(path)
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
         raise OSError("working folder is not a private folder")
     os.chmod(path, 0o700, follow_symlinks=False)
+    if os.listdir(path):
+        raise OSError("working folder is not empty")
     return path
 
 

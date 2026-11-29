@@ -1059,6 +1059,61 @@ class Common(unittest.TestCase):
         self.assertIn(os.path.join(home, ".local", "bin"), copy.SEARCH_DIRS)
 
 
+class PrivateDir(unittest.TestCase):
+    """common.private_dir: the empty 0700 working folder of the claude and agy runs, inside the 0700 cache folder."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.tmp = folder.name
+        self.cache = os.path.join(folder.name, "cache")
+        self.addCleanup(os.umask, os.umask(0o022))  # the usual umask: a new folder is 0755 unless made private
+
+    def test_a_working_folder_that_is_not_empty_is_refused_and_nothing_in_it_is_deleted(self):
+        for i, name in enumerate(("notes.txt", ".DS_Store")):  # a hidden file counts too
+            with self.subTest(name):
+                work = os.path.join(self.cache, f"work{i}")
+                os.makedirs(work)
+                with open(os.path.join(work, name), "w") as f:
+                    f.write("demo")
+                with self.assertRaisesRegex(OSError, "not empty"):
+                    common.private_dir(self.cache, f"work{i}")
+                self.assertEqual(os.listdir(work), [name])
+
+    def test_a_missing_cache_folder_is_created_private(self):
+        self.assertEqual(common.private_dir(self.cache, "work"), os.path.join(self.cache, "work"))
+        self.assertEqual(stat.S_IMODE(os.stat(self.cache).st_mode), 0o700)
+
+    def test_an_existing_cache_folder_open_to_others_is_made_private(self):
+        os.makedirs(self.cache)
+        os.chmod(self.cache, 0o755)
+        common.private_dir(self.cache, "work")
+        self.assertEqual(stat.S_IMODE(os.stat(self.cache).st_mode), 0o700)
+
+    def test_the_working_folder_is_made_private_every_time(self):
+        path = common.private_dir(self.cache, "work")
+        self.assertEqual(stat.S_IMODE(os.lstat(path).st_mode), 0o700)
+        os.chmod(path, 0o755)
+        self.assertEqual(common.private_dir(self.cache, "work"), path)  # still empty: accepted again
+        self.assertEqual(stat.S_IMODE(os.lstat(path).st_mode), 0o700)
+
+    def test_a_symlinked_cache_folder_is_refused(self):
+        elsewhere = os.path.join(self.tmp, "elsewhere")
+        os.makedirs(elsewhere)
+        os.symlink(elsewhere, self.cache)
+        with self.assertRaisesRegex(OSError, "symlink"):
+            common.private_dir(self.cache, "work")
+        self.assertEqual(os.listdir(elsewhere), [])
+
+    def test_a_symlinked_working_folder_is_refused(self):
+        elsewhere = os.path.join(self.tmp, "elsewhere")
+        os.makedirs(elsewhere)
+        os.makedirs(self.cache)
+        os.symlink(elsewhere, os.path.join(self.cache, "work"))
+        with self.assertRaisesRegex(OSError, "not a private folder"):
+            common.private_dir(self.cache, "work")
+
+
 # ---- providers --------------------------------------------------------------------------------------------
 
 class Providers(unittest.TestCase):
@@ -1899,6 +1954,16 @@ class ClaudeCode(unittest.TestCase):
             claude.read({})
         self.assertEqual(self.started, [])
 
+    def test_a_file_in_the_working_folder_keeps_claude_from_starting(self):
+        workspace = os.path.join(self.cache, claude.WORKSPACE)
+        os.makedirs(workspace)
+        with open(os.path.join(workspace, "CLAUDE.md"), "w") as f:
+            f.write("demo")
+        with self.assertRaisesRegex(OSError, "not empty"):
+            self.read()
+        self.assertEqual(self.started, [])
+        self.assertEqual(os.listdir(workspace), ["CLAUDE.md"])
+
     def test_no_answer_in_time_stops_claude(self):
         for settings, patch in [({}, 0.3), ({"timeout_seconds": 1}, 30)]:  # its own limit, or the provider's
             with self.subTest(settings=settings), mock.patch.object(claude, "TIMEOUT", patch):
@@ -2110,6 +2175,16 @@ class GeminiAgy(unittest.TestCase):
             self.read()
         self.assertEqual([c[0][1:] for c in self.calls], [["--version"]])
         self.assertIsNone(self.state())  # nothing recorded for a run that never started
+
+    def test_a_file_in_the_working_folder_keeps_agy_from_starting(self):
+        workspace = os.path.join(self.cache, gemini.AGY_WORKSPACE)
+        os.makedirs(workspace)
+        with open(os.path.join(workspace, "GEMINI.md"), "w") as f:
+            f.write("demo")
+        state = self.read_fails()
+        self.assertEqual([c[0][1:] for c in self.calls], [["--version"]])
+        self.assertIsNone(state)  # no gemini-agy-off.json: the run never started
+        self.assertEqual(os.listdir(workspace), ["GEMINI.md"])
 
     def test_a_timeout_pauses_agy_and_the_next_read_starts_no_process(self):
         state = self.read_fails(fail=subprocess.TimeoutExpired(["agy"], gemini.AGY_TIMEOUT))
