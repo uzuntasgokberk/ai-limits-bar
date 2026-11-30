@@ -21,13 +21,16 @@ import contextlib
 import fcntl
 import http.server
 import importlib.util
+import inspect
 import io
 import json
 import os
 import pwd
 import re
 import select
+import shlex
 import shutil
+import signal
 import stat
 import struct
 import subprocess
@@ -70,7 +73,7 @@ def provider_guard(where):
 
 # Every way a provider module reaches the outside, as bound in that module (tests that need one patch it themselves,
 # and the guard is back when their patch ends). common's own functions stay real: the loopback tests use them.
-GUARDED_CALLS = [(claude, "find_tool"), (claude, "Popen"), (codex, "find_tool"), (copilot, "run"),
+GUARDED_CALLS = [(claude, "find_tool"), (claude, "start"), (codex, "find_tool"), (copilot, "run"),
                  (copilot, "find_tool"), (foundry, "run"), (foundry, "find_tool"),
                  (gemini, "localhost_json"), (gemini, "run"), (gemini, "find_tool"),  # gemini: agy
                  (panel, "run"),  # panel.run: a real window
@@ -841,6 +844,30 @@ def loopback_server(status=200, headers=None, body=b"{}"):
 
 
 class Common(unittest.TestCase):
+    def test_every_tool_starts_in_its_own_process_group(self):
+        """Tools start only through common.start (common.run uses it), so stopping one ends its process group."""
+        popen, run, system = "Popen" + "(", "subprocess." + "run(", "os." + "system("
+        package = os.path.dirname(common.__file__)
+        for folder, _, names in os.walk(package):
+            for name in names:
+                if not name.endswith(".py"):
+                    continue
+                with open(os.path.join(folder, name), encoding="utf-8") as f:
+                    source = f.read()
+                self.assertEqual(source.count(popen), 1 if name == "common.py" else 0, name)
+                self.assertNotIn(run, source, name)
+                self.assertNotIn(system, source, name)
+        self.assertIn("start_new_session=True", inspect.getsource(common.start))
+
+    def test_stop_signals_a_group_only_before_the_tool_is_reaped(self):
+        signals = []
+        with mock.patch.object(common.os, "killpg", lambda pid, sig: signals.append((pid, sig))):
+            for returncode, pid in ((0, 4242), (-9, 4242), (None, 1), (None, 0)):
+                common.stop(mock.Mock(returncode=returncode, pid=pid))
+            self.assertEqual(signals, [])  # reaped (its pid may be reused), or no real group
+            common.stop(mock.Mock(returncode=None, pid=4242))
+        self.assertEqual(signals, [(4242, signal.SIGKILL)])
+
     def test_redirects_are_not_followed(self):
         self.assertIsNone(common._NoRedirect().redirect_request(None, None, 302, "", {}, "http://x"))
 
@@ -1894,8 +1921,12 @@ class ClaudeCode(unittest.TestCase):
         def popen(argv, **kwargs):
             self.started.append((argv, kwargs))
             return self.fake
+
+        def stop(p, wait=5):  # common.stop signals a real process group; the fake has none (ProcessGroups tests it)
+            p.kill()
+            p.wait(wait)
         with mock.patch.object(claude, "find_tool", lambda name: tool if name == "claude" else None), \
-                mock.patch.object(claude, "Popen", popen):
+                mock.patch.object(claude, "start", popen), mock.patch.object(claude, "stop", stop):
             return claude.read(dict({"cache_dir": self.cache}, **(settings or {})))
 
     def read_with(self, **rate_limits):
@@ -1934,7 +1965,7 @@ class ClaudeCode(unittest.TestCase):
                                 "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
         workspace = os.path.join(self.cache, claude.WORKSPACE)
         self.assertEqual(kwargs, {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL,
-                                  "bufsize": 0, "env": common.ENV, "cwd": workspace})
+                                  "bufsize": 0, "cwd": workspace})  # common.start adds ENV and the process group
         self.assertEqual((stat.S_IMODE(os.stat(workspace).st_mode), os.listdir(workspace)), (0o700, []))
         self.assertEqual(self.fake.written(), claude.REQUEST)  # no message, so no model turn
         self.assertEqual(json.loads(claude.REQUEST), {"type": "control_request", "request_id": claude.REQUEST_ID,
@@ -2217,12 +2248,13 @@ class GeminiAgy(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(os.lstat(cwd2).st_mode), 0o700)
 
     def test_common_run_gives_no_input(self):
-        with mock.patch.object(common.subprocess, "run") as run:
-            run.return_value = subprocess.CompletedProcess([], 0, "", "")
-            common.run(["/bin/true"], 5, cwd="/tmp")
-        kwargs = run.call_args.kwargs
+        with mock.patch.object(common.subprocess, "Popen") as popen:
+            popen.return_value.communicate.return_value = ("", "")
+            popen.return_value.returncode = 0
+            self.assertEqual(common.run(["/bin/true"], 5, cwd="/tmp"), (0, "", ""))
+        kwargs = popen.call_args.kwargs
         self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
-        self.assertEqual((kwargs["cwd"], kwargs["env"]), ("/tmp", common.ENV))
+        self.assertEqual((kwargs["cwd"], kwargs["env"], kwargs["start_new_session"]), ("/tmp", common.ENV, True))
 
     def test_an_older_or_unknown_agy_is_never_asked(self):
         for version in ("1.5.17\n", "1.4.99\n", "0.9.0\n", "agy 1.5.18\n", "", "1.5\n", "x" * 100):
@@ -3413,7 +3445,9 @@ class CodexChannel(unittest.TestCase):
 
 
 FAKE_CODEX = """#!{python} -I
-import json, sys
+import json, os, shlex, sys
+if {mode!r} == "child":  # starts a helper that stays, holding the output open; otherwise like "normal"
+    os.system("sleep 30 & echo $! > " + shlex.quote({log!r} + ".child"))
 with open({log!r}, "a") as log:
     log.write(json.dumps(sys.argv[1:]) + "\\n")
     for line in sys.stdin:
@@ -3474,6 +3508,75 @@ class CodexAppServer(unittest.TestCase):
         self.assertIsInstance(error, RuntimeError)
         self.assertLess(time.monotonic() - start, 8)  # the fake's start-up plus the 0.5 s deadline, not a hang
         self.assertEqual([m["method"] for m in log[1:]], ["initialize"])  # nothing more without an answer
+
+
+GRANDCHILD_TOOL = """#!/bin/sh
+sleep 30 &
+echo $! > {pidfile}
+sleep 30
+"""
+
+
+class ProcessGroups(unittest.TestCase):
+    """A tool that is stopped takes along what it started in its process group. Real throwaway scripts, each starting
+    a `sleep` that stays and holds the tool's output open, as a helper of a real tool could; never a real tool."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.dir = folder.name
+
+    def tool(self, name="tool"):
+        script, pidfile = os.path.join(self.dir, name), os.path.join(self.dir, "child.pid")
+        with open(script, "w") as f:
+            f.write(GRANDCHILD_TOOL.format(pidfile=shlex.quote(pidfile)))
+        os.chmod(script, 0o700)
+        return script, pidfile
+
+    def pid(self, pidfile):
+        """The pid of the helper the tool started."""
+        with open(pidfile) as f:
+            return int(f.read())
+
+    def assert_gone(self, pid, seconds=3):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except (ProcessLookupError, PermissionError):  # gone (a PermissionError would be another user's)
+                return
+            time.sleep(0.05)
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)  # don't leave it running
+        self.fail(f"the helper {pid} the tool started is still running")
+
+    def test_a_command_that_timed_out_is_stopped_with_what_it_started(self):
+        script, pidfile = self.tool()
+        start = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            common.run([script], 0.5)
+        self.assertLess(time.monotonic() - start, 5)  # the helper holding the output open doesn't hold the read
+        self.assert_gone(self.pid(pidfile))
+
+    def test_claude_code_that_did_not_answer_is_stopped_with_what_it_started(self):
+        script, pidfile = self.tool("claude")
+        cache = os.path.join(self.dir, "cache")
+        with mock.patch.object(claude, "find_tool", lambda name: script if name == "claude" else None), \
+                mock.patch.object(claude, "start", common.start), \
+                self.assertRaisesRegex(RuntimeError, "in time"):  # the suite-wide guard is lifted here only
+            claude.usage({"cache_dir": cache, "timeout_seconds": 1})
+        self.assert_gone(self.pid(pidfile))
+        self.assertEqual(os.listdir(os.path.join(cache, claude.WORKSPACE)), [])
+
+    def test_codex_app_server_is_stopped_with_what_it_started(self):
+        log, script = os.path.join(self.dir, "log"), os.path.join(self.dir, "codex")
+        with open(script, "w") as f:
+            f.write(FAKE_CODEX.format(python=sys.executable, log=log, mode="child"))
+        os.chmod(script, 0o700)
+        with mock.patch.object(codex, "find_tool", return_value=script):
+            result = codex._app_server(timeout=10)
+        self.assertEqual(result["rateLimits"]["primary"]["usedPercent"], 29)  # answered as usual
+        self.assert_gone(self.pid(log + ".child"))
 
 
 class FoundrySpend(unittest.TestCase):
@@ -5324,8 +5427,8 @@ class PanelOnScreen(unittest.TestCase):
     def test_choose_with_the_real_panel(self):
         real_show = panel.show
 
-        def self_saving(rows, mode="panel", timeout=panel.TIMEOUT):
-            code, out, err = real_show(rows, "selftest-save", 30)
+        def self_saving(rows, mode="panel", timeout=panel.TIMEOUT, gauge=True, groups=None):
+            code, out, err = real_show(rows, "selftest-save", 30, gauge, groups)
             return code, "".join(x + "\n" for x in out.splitlines() if not x.startswith("#")), err
         with tempfile.TemporaryDirectory() as d:
             config = os.path.join(d, "config.json")

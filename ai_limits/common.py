@@ -14,6 +14,7 @@ import math
 import os
 import pwd
 import re
+import signal
 import stat
 import subprocess
 import tempfile
@@ -100,12 +101,41 @@ def find_tool(name):
     return None
 
 
+def start(argv, **kwargs):
+    """Start a tool without a shell, with ENV, as the leader of a new process group (a new session), so that `stop`
+    can end it together with what it started. `start_new_session`, not `process_group`: Python 3.9."""
+    return subprocess.Popen(argv, env=ENV, start_new_session=True, **kwargs)
+
+
+def stop(p, wait=5):
+    """Kill a tool from `start` and every process still in its group (one that started its own session is not
+    reached), then reap it. The group is signalled only while `p` is not reaped yet: until then its pid, which is
+    the group's id, can't be reused, so the signal can't reach another process."""
+    if p.returncode is None and p.pid > 1:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:  # the group is gone
+            pass
+    try:
+        p.wait(timeout=wait)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def run(argv, timeout, cwd=None):
     """Run a command without a shell, with ENV, no input (stdin is /dev/null) and, if given, `cwd` as its working
-    folder; returns (exit code, stdout, stderr)."""
-    p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=ENV, cwd=cwd,
-                       stdin=subprocess.DEVNULL)
-    return p.returncode, p.stdout, p.stderr
+    folder; returns (exit code, stdout, stderr). On a timeout, or if anything stops the wait, the command and what
+    it started in its process group are killed (see `stop`) and the exception goes on."""
+    p = start(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=cwd)
+    try:
+        out, err = p.communicate(timeout=timeout)
+    except BaseException:
+        stop(p)
+        raise
+    finally:
+        p.stdout.close()
+        p.stderr.close()
+    return p.returncode, out, err
 
 
 def private_dir(parent, name):
