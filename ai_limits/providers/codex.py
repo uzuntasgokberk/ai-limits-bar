@@ -17,7 +17,7 @@ import select
 import subprocess
 import time
 
-from ai_limits.common import ENV, NotConfigured, SessionExpired, find_tool, loads, result, row, to_epoch
+from ai_limits.common import NotConfigured, SessionExpired, find_tool, loads, result, row, start, stop, to_epoch
 
 SESSIONS = os.path.expanduser("~/.codex/sessions")
 # Read-only allow-list: nothing else can be sent.
@@ -112,8 +112,8 @@ def _app_server(timeout=12):
     codex = find_tool("codex")
     if not codex:
         raise NotConfigured("codex not installed")
-    p = subprocess.Popen([codex, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                         stderr=subprocess.DEVNULL, bufsize=0, env=ENV)
+    p = start([codex, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+              bufsize=0)
     try:
         channel = Channel(p.stdout.fileno(), p.stdin.fileno(), time.monotonic() + timeout)
         channel.send("initialize", 1, {"clientInfo": {"name": "ai-limits-bar", "title": "AI Limits Bar",
@@ -123,8 +123,7 @@ def _app_server(timeout=12):
         channel.send("account/rateLimits/read", 2)
         d = channel.wait(2)
     finally:
-        p.kill()
-        p.wait(timeout=5)
+        stop(p)  # the app-server does not exit by itself; this also ends what it started in its group
         p.stdin.close()
         p.stdout.close()
     if "error" in d:

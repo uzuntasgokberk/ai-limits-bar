@@ -19,10 +19,10 @@ import math
 import os
 import select
 import time
-from subprocess import DEVNULL, PIPE, Popen, TimeoutExpired
+from subprocess import DEVNULL, PIPE, TimeoutExpired
 
-from ai_limits.common import (ENV, NotConfigured, find_tool, loads, private_dir, provider_budget, result, row, shape,
-                              shape_key, to_epoch)
+from ai_limits.common import (NotConfigured, find_tool, loads, private_dir, provider_budget, result, row, shape,
+                              shape_key, start, stop, to_epoch)
 
 CLAUDE_ARGS = ("-p", "--safe-mode", "--no-session-persistence", "--input-format", "stream-json",
                "--output-format", "stream-json", "--verbose")
@@ -103,7 +103,8 @@ def usage(settings):
     """Claude Code's get_usage answer (a dict). NotConfigured without `claude`; RuntimeError without a cache folder
     (no working folder for it) and for anything but a timely answer. Its input is closed once it has answered or at
     the exchange's deadline (TIMEOUT, less if the provider's time is shorter); it then has up to EXIT_WAIT, within
-    the provider's own time less EXIT_MARGIN (at least 0.1 s), to exit by itself, and is killed otherwise."""
+    the provider's own time less EXIT_MARGIN (at least 0.1 s), to exit by itself, and is killed otherwise, with
+    anything it started that is still in its process group (common.stop)."""
     claude = find_tool("claude")
     if not claude:
         raise NotConfigured("claude not installed")
@@ -111,9 +112,9 @@ def usage(settings):
     if not isinstance(cache, str):
         raise RuntimeError("no cache folder")
     cwd = private_dir(cache, WORKSPACE)
-    start, budget = time.monotonic(), provider_budget(settings)
-    deadline, provider_end = start + min(TIMEOUT, budget), start + budget
-    p = Popen([claude, *CLAUDE_ARGS], stdin=PIPE, stdout=PIPE, stderr=DEVNULL, bufsize=0, env=ENV, cwd=cwd)
+    began, budget = time.monotonic(), provider_budget(settings)
+    deadline, provider_end = began + min(TIMEOUT, budget), began + budget
+    p = start([claude, *CLAUDE_ARGS], stdin=PIPE, stdout=PIPE, stderr=DEVNULL, bufsize=0, cwd=cwd)
     try:
         return exchange(p.stdout.fileno(), p.stdin.fileno(), deadline)
     finally:
@@ -125,8 +126,7 @@ def usage(settings):
             # After a timeout the exchange's deadline has passed, but the provider's time may still have seconds left.
             p.wait(timeout=max(0.1, min(EXIT_WAIT, provider_end - time.monotonic() - EXIT_MARGIN)))
         except TimeoutExpired:
-            p.kill()
-            p.wait(timeout=5)
+            stop(p)  # with anything it started in its process group
         p.stdout.close()
 
 
