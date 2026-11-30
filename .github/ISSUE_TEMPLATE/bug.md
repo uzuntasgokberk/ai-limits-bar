@@ -15,7 +15,7 @@ labels: bug
 
 **Python the launcher uses** (the first that exists of `/opt/homebrew/bin/python3`, `/usr/local/bin/python3`, `/usr/bin/python3`) and its version (`<that path> --version`):
 
-**Provider** (Claude / Codex / Gemini / GitHub Copilot / Microsoft Foundry) and its tool's version (Claude Code, `codex --version`, Antigravity or Gemini CLI, `gh --version`, `az version`):
+**Provider** (Claude / Codex / Gemini / GitHub Copilot / Microsoft Foundry) and its tool's version (Claude Code, `codex --version`, Antigravity and `agy --version`, `gh --version`, `az version`):
 
 **What the menu showed** (the fixed note text, for example "Couldn't read · last read 14:05", or "not set up on this Mac" in Providers…):
 

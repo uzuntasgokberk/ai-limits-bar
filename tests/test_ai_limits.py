@@ -27,6 +27,7 @@ import os
 import pwd
 import re
 import select
+import shutil
 import stat
 import struct
 import subprocess
@@ -69,23 +70,23 @@ def provider_guard(where):
 
 # Every way a provider module reaches the outside, as bound in that module (tests that need one patch it themselves,
 # and the guard is back when their patch ends). common's own functions stay real: the loopback tests use them.
-GUARDED_CALLS = [(claude, "run"), (claude, "https_json"), (codex, "find_tool"), (copilot, "run"),
-                 (copilot, "find_tool"), (foundry, "run"), (foundry, "find_tool"), (gemini, "https_json"),
-                 (gemini, "localhost_json"), (panel, "run"),  # panel.run: a real window
+GUARDED_CALLS = [(claude, "find_tool"), (claude, "Popen"), (codex, "find_tool"), (copilot, "run"),
+                 (copilot, "find_tool"), (foundry, "run"), (foundry, "find_tool"),
+                 (gemini, "localhost_json"), (gemini, "run"), (gemini, "find_tool"),  # gemini: agy
+                 (panel, "run"),  # panel.run: a real window
                  (ring, "run")]  # ring.run: osascript drawing the menu bar strip
 _GUARD_HOME = tempfile.TemporaryDirectory()
 
 
 def setUpModule():
     """The suite-wide guard against real provider reads (see the module docstring). The home-folder paths the
-    providers read without a tool (Antigravity's hub files, the Gemini CLI and Codex session files) point into an
-    empty temporary folder."""
+    providers read without a tool (Antigravity's hub files and Codex session files) point into an empty temporary
+    folder."""
     for module, name in GUARDED_CALLS:
         mock.patch.object(module, name, provider_guard(f"{module.__name__}.{name}")).start()
     empty = _GUARD_HOME.name
     for module, name, path in [(gemini, "ANTIGRAVITY_DIR", os.path.join(empty, "antigravity")),
                                (gemini, "HUB", os.path.join(empty, "antigravity", "daemon", "hub_*.json")),
-                               (gemini, "CLI_CREDENTIALS", os.path.join(empty, "oauth_creds.json")),
                                (codex, "SESSIONS", os.path.join(empty, "sessions")),
                                (ring, "LOGO_DIR", os.path.join(empty, "logos"))]:
         mock.patch.object(module, name, path).start()
@@ -842,8 +843,16 @@ def loopback_server(status=200, headers=None, body=b"{}"):
 class Common(unittest.TestCase):
     def test_redirects_are_not_followed(self):
         self.assertIsNone(common._NoRedirect().redirect_request(None, None, 302, "", {}, "http://x"))
-        with self.assertRaises(ValueError):
-            common.https_json("http://example.com", {})
+
+    def test_no_provider_sends_a_request_to_the_internet_itself(self):
+        """Every provider is asked through its own tool (Foundry's Cost Management URL goes to `az rest`, which sends
+        it); the only request this code sends itself is common.localhost_json, to 127.0.0.1."""
+        self.assertFalse(hasattr(common, "https_json"))
+        for module in (claude, codex, copilot, foundry, gemini):
+            with open(module.__file__, encoding="utf-8") as f:
+                source = f.read()
+            for client in ("urllib", "http.client", "import socket", "_read_json"):
+                self.assertNotIn(client, source, module.__name__)
 
     def test_localhost_only(self):
         for port in (0, 70000, "80", True):
@@ -1050,6 +1059,61 @@ class Common(unittest.TestCase):
         self.assertIn(os.path.join(home, ".local", "bin"), copy.SEARCH_DIRS)
 
 
+class PrivateDir(unittest.TestCase):
+    """common.private_dir: the empty 0700 working folder of the claude and agy runs, inside the 0700 cache folder."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.tmp = folder.name
+        self.cache = os.path.join(folder.name, "cache")
+        self.addCleanup(os.umask, os.umask(0o022))  # the usual umask: a new folder is 0755 unless made private
+
+    def test_a_working_folder_that_is_not_empty_is_refused_and_nothing_in_it_is_deleted(self):
+        for i, name in enumerate(("notes.txt", ".DS_Store")):  # a hidden file counts too
+            with self.subTest(name):
+                work = os.path.join(self.cache, f"work{i}")
+                os.makedirs(work)
+                with open(os.path.join(work, name), "w") as f:
+                    f.write("demo")
+                with self.assertRaisesRegex(OSError, "not empty"):
+                    common.private_dir(self.cache, f"work{i}")
+                self.assertEqual(os.listdir(work), [name])
+
+    def test_a_missing_cache_folder_is_created_private(self):
+        self.assertEqual(common.private_dir(self.cache, "work"), os.path.join(self.cache, "work"))
+        self.assertEqual(stat.S_IMODE(os.stat(self.cache).st_mode), 0o700)
+
+    def test_an_existing_cache_folder_open_to_others_is_made_private(self):
+        os.makedirs(self.cache)
+        os.chmod(self.cache, 0o755)
+        common.private_dir(self.cache, "work")
+        self.assertEqual(stat.S_IMODE(os.stat(self.cache).st_mode), 0o700)
+
+    def test_the_working_folder_is_made_private_every_time(self):
+        path = common.private_dir(self.cache, "work")
+        self.assertEqual(stat.S_IMODE(os.lstat(path).st_mode), 0o700)
+        os.chmod(path, 0o755)
+        self.assertEqual(common.private_dir(self.cache, "work"), path)  # still empty: accepted again
+        self.assertEqual(stat.S_IMODE(os.lstat(path).st_mode), 0o700)
+
+    def test_a_symlinked_cache_folder_is_refused(self):
+        elsewhere = os.path.join(self.tmp, "elsewhere")
+        os.makedirs(elsewhere)
+        os.symlink(elsewhere, self.cache)
+        with self.assertRaisesRegex(OSError, "symlink"):
+            common.private_dir(self.cache, "work")
+        self.assertEqual(os.listdir(elsewhere), [])
+
+    def test_a_symlinked_working_folder_is_refused(self):
+        elsewhere = os.path.join(self.tmp, "elsewhere")
+        os.makedirs(elsewhere)
+        os.makedirs(self.cache)
+        os.symlink(elsewhere, os.path.join(self.cache, "work"))
+        with self.assertRaisesRegex(OSError, "not a private folder"):
+            common.private_dir(self.cache, "work")
+
+
 # ---- providers --------------------------------------------------------------------------------------------
 
 class Providers(unittest.TestCase):
@@ -1120,25 +1184,19 @@ class Providers(unittest.TestCase):
             with mock.patch("os.getuid", return_value=os.getuid() + 1):
                 self.assertIsNone(gemini.hub())  # owned by someone else
 
-    def test_gemini_falls_back_when_antigravity_fails(self):
-        cli_rows = [row("demo-pro", percent=31.0)]
+    def test_gemini_says_antigravity_did_not_answer_when_it_fails_and_agy_has_nothing(self):
         with mock.patch.object(gemini, "hub", return_value=(1234, "demo-csrf-token")), \
-                mock.patch.object(gemini, "antigravity", side_effect=RuntimeError("request failed")):
-            with mock.patch.object(gemini, "_gemini_cli", return_value=cli_rows):
-                r = gemini.read({})
-            self.assertEqual(r["details"], ["Source: Gemini CLI"])
-            self.assertEqual(r["rows"], cli_rows)
-            with mock.patch.object(gemini, "_gemini_cli", return_value=None):
-                with self.assertRaisesRegex(common.Unavailable, "Antigravity did not answer"):
-                    gemini.read({})
+                mock.patch.object(gemini, "antigravity", side_effect=RuntimeError("request failed")), \
+                self.assertRaisesRegex(common.Unavailable, "Antigravity did not answer"):
+            gemini.read({})
 
-    def test_gemini_cli_buckets(self):
-        rows = gemini.quota_rows({"buckets": [
-            {"modelId": "gemini-demo-pro", "tokenType": "REQUESTS", "remainingFraction": 0.38,
-             "resetTime": "2031-05-28T08:00:00Z"},
-            {"modelId": "gemini-demo-fast", "remainingFraction": 0.87}, {"modelId": "x"}, "bad"]})
-        self.assertEqual([x["label"] for x in rows], ["demo-pro", "demo-fast"])
-        self.assertEqual(gemini.quota_rows(None), [])
+    def test_gemini_never_reads_a_google_token_or_sends_a_request_itself(self):
+        """Both sources sign in on their own: the module has no HTTPS client and no credentials path (the old Gemini
+        CLI fallback read ~/.gemini/oauth_creds.json and sent its token to Google)."""
+        for name in ("https_json", "CLI_CREDENTIALS", "CODE_ASSIST", "_gemini_cli"):
+            self.assertFalse(hasattr(gemini, name), name)
+        with open(gemini.__file__, encoding="utf-8") as f:
+            self.assertNotIn("oauth_creds", f.read())
 
     def test_copilot_parse(self):
         r = copilot.parse({"token_based_billing": True, "quota_reset_date_utc": "2032-02-01T00:00:00.000Z",
@@ -1213,54 +1271,6 @@ class Providers(unittest.TestCase):
                         copilot.read({})
                     self.assertLess(time.monotonic() - start, 1.0)
 
-    def test_claude_keychain_item_with_too_long_an_integer_fails_like_one_that_is_not_json(self):
-        item = '{"claudeAiOauth": {"accessToken": "demo-token", "expiresAt": 4102444800000, "demoCount": %s}}'
-        calls = []
-
-        def fake_https(url, headers, **kwargs):
-            calls.append(url)
-            return {"limits": [{"kind": "session", "percent": 5}]}
-        with mock.patch.object(claude, "https_json", fake_https):
-            with mock.patch.object(claude, "run", return_value=(0, item % 7, "")):
-                self.assertEqual(claude.read({})["rows"][0]["percent"], 5.0)
-            self.assertEqual(len(calls), 1)
-            calls.clear()
-            for what, out in [("not JSON", "{not json")] + [(f"{len(d)} digits", item % d) for d in long_ints()]:
-                with self.subTest(what), mock.patch.object(claude, "run", return_value=(0, out, "")):
-                    start = time.monotonic()
-                    with self.assertRaises(ValueError):  # main shows its fixed "Couldn't read"
-                        claude.read({})
-                    self.assertLess(time.monotonic() - start, 1.0)
-        self.assertEqual(calls, [])  # the token never went out
-
-    def test_claude_stats_file_with_too_long_an_integer_is_ignored_like_one_that_is_not_json(self):
-        stats = '{"dailyModelTokens": [{"date": "%s", "tokensByModel": {"claude-demo": 1200}}], "demoCount": %s}'
-        expired = '{"claudeAiOauth": {"accessToken": "demo-token", "expiresAt": 1000}}'
-        real_open = open
-        with tempfile.TemporaryDirectory() as d:
-            path = os.path.join(d, "stats-cache.json")
-
-            def fake_open(file, *args, **kwargs):
-                """claude._fallback's file, redirected: ~/.claude is never opened."""
-                if not str(file).endswith(os.path.join(".claude", "stats-cache.json")):
-                    raise AssertionError(f"unexpected open in claude: {file}")
-                return real_open(path, *args, **kwargs)
-            with mock.patch.object(claude, "open", fake_open, create=True), \
-                    mock.patch.object(claude, "run", return_value=(0, expired, "")):
-                today = datetime.now().strftime("%Y-%m-%d")  # claude uses the local date too
-                bad = [("not JSON", "{not json")] + [(f"{len(x)} digits", stats % (today, x)) for x in long_ints()]
-                for what, text in [("valid", stats % (today, 7))] + bad:
-                    with self.subTest(what):
-                        with real_open(path, "w", encoding="utf-8") as f:
-                            f.write(text)
-                        start = time.monotonic()
-                        r = claude.read({})
-                        self.assertLess(time.monotonic() - start, 1.0)
-                        self.assertEqual((r["status"], r["note"]),
-                                         ("expired", "Session expired: open Claude Code once"))
-                        self.assertEqual(r["details"], ["Today demo: 1.2K tokens"] if what == "valid"
-                                         else ["No local record for today"])
-
     def test_gemini_hub_file_with_too_long_an_integer_is_skipped_like_one_that_is_not_json(self):
         hub = '{"pid": %d, "httpPort": %d, "csrfToken": "abcdefgh12", "demoCount": %s}'
         digits = "7" * (common.MAX_INT_DIGITS + 1)  # only the first 64 KB are read
@@ -1282,31 +1292,6 @@ class Providers(unittest.TestCase):
                         f.write(text)
                     os.utime(newest, (NOW, NOW))
                     self.assertEqual(gemini.hub(), (1111, "abcdefgh12"))  # the newest file is skipped
-
-    def test_gemini_cli_credentials_with_too_long_an_integer_are_ignored_like_ones_that_are_not_json(self):
-        creds = '{"access_token": "demo-token", "expiry_date": 4102444800000, "demoCount": %s}'
-        calls = []
-
-        def fake_https(url, headers, timeout=10, body=None):
-            calls.append(url)
-            return {"buckets": [{"modelId": "gemini-demo", "remainingFraction": 0.5}]}
-        with tempfile.TemporaryDirectory() as d:
-            path = os.path.join(d, "oauth_creds.json")
-            with mock.patch.object(gemini, "CLI_CREDENTIALS", path), \
-                    mock.patch.object(gemini, "https_json", fake_https):
-                with open(path, "w") as f:
-                    f.write(creds % 7)
-                self.assertEqual([x["label"] for x in gemini._gemini_cli()], ["demo"])
-                self.assertEqual(len(calls), 2)
-                calls.clear()
-                for what, text in [("not JSON", "{not json")] + [(f"{len(x)} digits", creds % x) for x in long_ints()]:
-                    with self.subTest(what):
-                        with open(path, "w") as f:
-                            f.write(text)
-                        start = time.monotonic()
-                        self.assertIsNone(gemini._gemini_cli())
-                        self.assertLess(time.monotonic() - start, 1.0)
-        self.assertEqual(calls, [])  # the token never went out
 
 
 def gemini_summary():
@@ -1704,18 +1689,15 @@ class GeminiQuotaSummary(unittest.TestCase):
         rows, details, _ = self.read(gemini_summary(), {"userStatus": "odd"})
         self.assertEqual(([x["label"] for x in rows], details), (SUMMARY_LABELS, []))
 
-    def test_both_requests_failing_falls_back_to_the_gemini_cli(self):
-        """Assumed shape, not observed: both local requests fail; read() then tries the Gemini CLI, as before."""
-        cli_rows = [row("demo-pro", percent=31.0)]
-
+    def test_both_requests_failing_is_unavailable_without_agy(self):
+        """Assumed shape, not observed: both local requests fail and there is no agy to ask."""
         def fail(*args, **kwargs):
             raise RuntimeError("request failed")
 
         with mock.patch.object(gemini, "hub", return_value=(1234, "demo-csrf-token")), \
                 mock.patch.object(gemini, "localhost_json", fail), \
-                mock.patch.object(gemini, "_gemini_cli", return_value=cli_rows):
-            r = gemini.read({})
-        self.assertEqual((r["rows"], r["details"]), (cli_rows, ["Source: Gemini CLI"]))
+                self.assertRaisesRegex(common.Unavailable, "Antigravity did not answer"):
+            gemini.read({})
 
     def test_read_returns_the_summary_rows(self):
         def fake(port, path, headers, body, timeout=8):
@@ -1791,6 +1773,689 @@ class GeminiQuotaSummary(unittest.TestCase):
                            {"provider": "gemini", "limit": "All models"})
         self.assertEqual(menu_lines(text)[0].split(" | ")[0], "–")
         self.assertIn("--Gemini · All models (not available) | checked=true", menu_lines(text))
+
+
+def agy_usage(groups=None, **top):
+    """`agy -p "/usage" --output-format json` as observed with agy 1.5.18 (Nov 2026): the same keys, value types and
+    order; a window that has not started had remaining_fraction 1 and reset_time 1970-01-01T00:00:00Z. The fractions
+    are of the observed kind; texts and times are made up."""
+    def bucket(bucket_id, name, window, fraction, reset):
+        return {"id": bucket_id, "name": name, "description": "Example bucket description.", "window": window,
+                "remaining_fraction": fraction, "reset_time": reset}
+    if groups is None:
+        groups = [
+            {"name": "Gemini Models", "description": "Example group description.", "buckets": [
+                bucket("gemini-weekly", "Weekly Limit Remaining", "weekly", 0.9378467798233032, "2031-05-30T08:00:00Z"),
+                bucket("gemini-5h", "Five Hour Limit Remaining", "5h", 0.7979056239128113, "2031-05-26T13:00:00Z")]},
+            {"name": "Claude and GPT models", "description": "Example group description.", "buckets": [
+                bucket("3p-weekly", "Weekly Limit Remaining", "weekly", 0.9783058166503906, "2031-05-30T09:30:00Z"),
+                {"id": "3p-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 1,
+                 "reset_time": "1970-01-01T00:00:00Z"}]}]
+    d = {"conversation_id": "", "status": "SUCCESS", "response": "Gemini Models\tWeekly Limit Remaining\t94%\n",
+         "duration_seconds": 0, "num_turns": 0,
+         "usage": {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "cache_read_tokens": 0,
+                   "total_tokens": 0},
+         "command": {"name": "usage", "data": {"description": "Example description.", "groups": groups}}}
+    d.update(top)
+    return d
+
+
+def claude_usage(**top):
+    """Claude Code's get_usage answer as observed (Claude Code 2.1.330, Nov 2026): the same keys and nesting where
+    this tool reads them, made-up numbers, texts and times. rate_limits is the answer of /api/oauth/usage."""
+    future = "2031-05-30T08:00:00.000000+00:00"
+    limits = [{"kind": "session", "group": "session", "percent": 37, "severity": "normal", "resets_at": future,
+               "scope": None, "is_active": False},
+              {"kind": "weekly_all", "group": "weekly", "percent": 64, "severity": "warning", "resets_at": future,
+               "scope": None, "is_active": True},
+              {"kind": "weekly_scoped", "group": "weekly", "percent": 40, "severity": "normal", "resets_at": future,
+               "scope": {"model": {"id": None, "display_name": "Fable"}, "surface": None}, "is_active": False}]
+    rate_limits = {
+        "five_hour": {"utilization": 37, "resets_at": future, "limit_dollars": None, "used_dollars": None},
+        "seven_day": {"utilization": 64, "resets_at": future, "limit_dollars": None, "used_dollars": None},
+        "seven_day_oauth_apps": None, "seven_day_opus": None, "seven_day_sonnet": None,
+        "extra_usage": {"is_enabled": False, "monthly_limit": None, "used_credits": None, "utilization": None},
+        "limits": limits,
+        "spend": {"used": {"amount_minor": 0, "currency": "XXX", "exponent": 2}, "percent": 0, "enabled": False},
+        "seven_day_breakdown": {"as_of": future, "window_started_at": future, "rows": [
+            {"key": "claude_code", "display_name": "Claude Code", "percent": 60, "percent_of_limit": 50},
+            {"key": "chat", "display_name": "Chats", "percent": 40, "percent_of_limit": 33}]},
+        "weekly_scoped_shares": [{"limit_index": 2, "used_percent_of_weekly": 40, "allowance_percent_of_weekly": 50}]}
+    d = {"session": {"total_cost_usd": 0, "total_api_duration_ms": 0, "total_duration_ms": 0, "total_lines_added": 0,
+                     "total_lines_removed": 0, "model_usage": {}},
+         "subscription_type": "team", "rate_limits_available": True, "rate_limits": rate_limits}
+    d.update(top)
+    return d
+
+
+def control_response(answer, request_id=None, subtype="success"):
+    return (json.dumps({"type": "control_response", "response": {
+        "subtype": subtype, "request_id": claude.REQUEST_ID if request_id is None else request_id,
+        "response": answer}}) + "\n").encode()
+
+
+class FakeClaude:
+    """Stands in for the claude process with real pipes, so select() and os.read() work: it has already printed
+    `output`; with `stay_open` its output stays open after that (Claude Code waiting for more input); without
+    `exits` it does not exit when its input is closed, so it has to be killed."""
+
+    def __init__(self, output=b"", stay_open=False, exits=True):
+        in_r, in_w = os.pipe()
+        out_r, out_w = os.pipe()
+        self.stdin, self.stdout = os.fdopen(in_w, "wb", buffering=0), os.fdopen(out_r, "rb", buffering=0)
+        self.in_r, self.out_w = in_r, out_w
+        os.write(out_w, output)  # small: below the pipe's buffer
+        if not stay_open:
+            os.close(out_w)
+            self.out_w = None
+        self.exits, self.killed, self.waits = exits, False, []
+
+    def written(self):
+        """Everything the plugin wrote; it closed its end, so this ends."""
+        data = b""
+        while True:
+            chunk = os.read(self.in_r, 65536)
+            if not chunk:
+                return data
+            data += chunk
+
+    def wait(self, timeout=None):
+        self.waits.append(timeout)
+        if not self.exits and not self.killed:
+            raise subprocess.TimeoutExpired("claude", timeout)
+        return 0
+
+    def kill(self):
+        self.killed = True
+
+    def close(self):
+        for fd in (self.in_r, self.out_w):
+            if fd is not None:
+                os.close(fd)
+        for f in (self.stdin, self.stdout):
+            if not f.closed:
+                f.close()
+
+
+class ClaudeCode(unittest.TestCase):
+    """Claude's limits come from Claude Code's own get_usage answer: a fake claude process, never the real one."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.cache = os.path.join(folder.name, "cache")
+        os.makedirs(self.cache)
+        self.started, self.fake = [], None
+
+    def read(self, output=None, settings=None, tool="/demo/bin/claude", **proc):
+        self.fake = FakeClaude(control_response(claude_usage()) if output is None else output, **proc)
+        self.addCleanup(self.fake.close)
+
+        def popen(argv, **kwargs):
+            self.started.append((argv, kwargs))
+            return self.fake
+        with mock.patch.object(claude, "find_tool", lambda name: tool if name == "claude" else None), \
+                mock.patch.object(claude, "Popen", popen):
+            return claude.read(dict({"cache_dir": self.cache}, **(settings or {})))
+
+    def read_with(self, **rate_limits):
+        """read() of the fixture answer with these rate_limits fields replaced."""
+        answer = claude_usage()
+        answer["rate_limits"].update(rate_limits)
+        return self.read(control_response(answer))
+
+    def read_answer(self, answer):
+        """claude.read with `answer` as Claude Code's answer, without the fake process: for answers larger than the
+        pipe's buffer, which FakeClaude fills before anything reads it."""
+        with mock.patch.object(claude, "usage", return_value=answer):
+            return claude.read({"cache_dir": self.cache})
+
+    # Values where the answer should have a number: none is one. common.loads lets an integer of 401 digits through,
+    # and json reads NaN.
+    NOT_NUMBERS = {"text": "abc", "text of a number": "37", "list": [37], "integer too large for a float": 10 ** 400,
+                   "true": True, "NaN": float("nan")}
+    GOOD_ROWS = [("5-hour", 37.0), ("Weekly", 64.0), ("Weekly Fable", 40.0)]  # those of claude_usage()
+
+    def test_rows_and_details_come_from_claude_codes_answer(self):
+        r = render.normalize(self.read())
+        self.assertEqual([(x["label"], x["percent"], x["window"]) for x in r["rows"]],
+                         [("5-hour", 37.0, "5h"), ("Weekly", 64.0, "weekly"), ("Weekly Fable", 40.0, None)])
+        self.assertEqual(r["rows"][0]["resets"], common.to_epoch("2031-05-30T08:00:00.000000+00:00"))
+        self.assertEqual(r["details"], ["This week by surface (% of limit): Claude Code 50%, Chats 33%",
+                                        "Fable share: 50% of the weekly limit, 40% used"])
+        older = claude_usage()
+        del older["rate_limits"]["limits"]  # the endpoint's older shape: five_hour / seven_day only
+        self.assertEqual([x["label"] for x in self.read(control_response(older))["rows"]], ["5-hour", "Weekly"])
+
+    def test_the_only_input_is_the_fixed_request_in_a_quiet_private_run(self):
+        self.read()
+        (argv, kwargs), = self.started
+        self.assertEqual(argv, ["/demo/bin/claude", "-p", "--safe-mode", "--no-session-persistence",
+                                "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"])
+        workspace = os.path.join(self.cache, claude.WORKSPACE)
+        self.assertEqual(kwargs, {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL,
+                                  "bufsize": 0, "env": common.ENV, "cwd": workspace})
+        self.assertEqual((stat.S_IMODE(os.stat(workspace).st_mode), os.listdir(workspace)), (0o700, []))
+        self.assertEqual(self.fake.written(), claude.REQUEST)  # no message, so no model turn
+        self.assertEqual(json.loads(claude.REQUEST), {"type": "control_request", "request_id": claude.REQUEST_ID,
+                                                      "request": {"subtype": "get_usage", "skip_behaviors": True}})
+        self.assertTrue(self.fake.stdin.closed)
+        self.assertFalse(self.fake.killed)  # it exited by itself once its input was closed
+        self.assertLessEqual(self.fake.waits[0], claude.EXIT_WAIT)
+
+    def test_other_messages_and_answers_to_other_requests_are_skipped(self):
+        noise = (b"not json\n" + json.dumps({"type": "system", "subtype": "init"}).encode() + b"\n"
+                 + control_response({"rate_limits": None}, request_id="someone-else"))
+        r = self.read(noise + control_response(claude_usage()))
+        self.assertEqual(len(r["rows"]), 3)
+
+    def test_an_error_or_an_answer_without_limits_fails(self):
+        no_rows = claude_usage()
+        no_rows["rate_limits"] = {"limits": [], "five_hour": None}
+        for what, output in [("error", control_response({"error": "unknown request"}, subtype="error")),
+                             ("error without answer", control_response(None)),
+                             ("no rate limits", control_response(claude_usage(rate_limits=None))),
+                             ("no rows", control_response(no_rows)), ("closed output", b""),
+                             ("not json", b"{not json\n")]:
+            with self.subTest(what), self.assertRaises(RuntimeError):
+                self.read(output)
+
+    def test_no_plan_limits_hides_the_section(self):
+        with self.assertRaises(common.NotConfigured):  # an API key, Bedrock or Vertex
+            self.read(control_response(claude_usage(rate_limits_available=False, rate_limits=None)))
+
+    def test_nothing_runs_without_claude_or_a_cache_folder(self):
+        with self.assertRaises(common.NotConfigured):
+            self.read(tool=None)
+        with mock.patch.object(claude, "find_tool", lambda name: "/demo/bin/claude"), \
+                self.assertRaisesRegex(RuntimeError, "no cache folder"):
+            claude.read({})
+        self.assertEqual(self.started, [])
+
+    def test_a_file_in_the_working_folder_keeps_claude_from_starting(self):
+        workspace = os.path.join(self.cache, claude.WORKSPACE)
+        os.makedirs(workspace)
+        with open(os.path.join(workspace, "CLAUDE.md"), "w") as f:
+            f.write("demo")
+        with self.assertRaisesRegex(OSError, "not empty"):
+            self.read()
+        self.assertEqual(self.started, [])
+        self.assertEqual(os.listdir(workspace), ["CLAUDE.md"])
+
+    def test_no_answer_in_time_stops_claude(self):
+        for settings, patch in [({}, 0.3), ({"timeout_seconds": 1}, 30)]:  # its own limit, or the provider's
+            with self.subTest(settings=settings), mock.patch.object(claude, "TIMEOUT", patch):
+                start = time.monotonic()
+                with self.assertRaisesRegex(RuntimeError, "in time"):
+                    self.read(b"", settings, stay_open=True, exits=False)
+                self.assertLess(time.monotonic() - start, 1.5)
+                self.assertTrue(self.fake.killed)
+
+    def test_after_a_timeout_claude_gets_the_rest_of_the_providers_time_to_exit(self):
+        with mock.patch.object(claude, "TIMEOUT", 0.3), self.assertRaisesRegex(RuntimeError, "in time"):
+            self.read(b"", stay_open=True, exits=False)  # the default provider timeout: 15 s
+        self.assertGreater(self.fake.waits[0], 1)
+        self.assertLessEqual(self.fake.waits[0], claude.EXIT_WAIT)
+        self.assertTrue(self.fake.killed)  # it did not exit (the fake raises at once instead of waiting)
+
+    def test_after_a_timeout_with_no_provider_time_left_claude_gets_the_shortest_wait(self):
+        with self.assertRaisesRegex(RuntimeError, "in time"):
+            self.read(b"", {"timeout_seconds": 1}, stay_open=True, exits=False)
+        self.assertEqual(self.fake.waits[0], 0.1)
+
+    def test_after_an_answer_in_time_claude_gets_at_most_exit_wait_to_exit(self):
+        self.read()
+        self.assertEqual(self.fake.waits, [claude.EXIT_WAIT])  # the provider's time has far more left
+        self.assertFalse(self.fake.killed)
+
+    def test_too_much_output_fails(self):
+        with mock.patch.object(claude, "MAX_LINE", 100), self.assertRaisesRegex(RuntimeError, "too long"):
+            self.read(b"x" * 200 + b"\n" + control_response(claude_usage()))
+        with mock.patch.object(claude, "MAX_LINE", 100), self.assertRaisesRegex(RuntimeError, "too long"):
+            self.read(b"x" * 200, stay_open=True)  # no line end at all
+        with mock.patch.object(claude, "MAX_TOTAL", 500), self.assertRaisesRegex(RuntimeError, "too much"):
+            self.read(b"{}\n" * 300, stay_open=True)
+
+    def test_a_kind_that_is_not_text_gives_a_limit_row_without_a_window(self):
+        limits = claude_usage()["rate_limits"]["limits"]
+        r = self.read_with(limits=limits + [{"kind": ["session"], "percent": 5}, {"kind": {"a": 1}, "percent": 6}])
+        self.assertEqual([(x["label"], x["percent"], x["window"]) for x in r["rows"]],
+                         [("5-hour", 37.0, "5h"), ("Weekly", 64.0, "weekly"), ("Weekly Fable", 40.0, None),
+                          ("Limit", 5.0, None), ("Limit", 6.0, None)])
+
+    def test_a_limit_whose_percent_is_not_a_finite_number_is_skipped(self):
+        for what, bad in self.NOT_NUMBERS.items():
+            with self.subTest(what):
+                limits = [{"kind": "session", "percent": bad}] + claude_usage()["rate_limits"]["limits"]
+                r = self.read_with(limits=limits)
+                self.assertEqual([(x["label"], x["percent"]) for x in r["rows"]], self.GOOD_ROWS)
+
+    def test_a_legacy_limit_whose_utilization_is_not_a_finite_number_is_skipped(self):
+        for what, bad in self.NOT_NUMBERS.items():
+            with self.subTest(what):
+                older = claude_usage()
+                del older["rate_limits"]["limits"]
+                older["rate_limits"]["seven_day_opus"] = {"utilization": bad, "resets_at": None}
+                r = self.read(control_response(older))
+                self.assertEqual([(x["label"], x["percent"]) for x in r["rows"]], self.GOOD_ROWS[:2])
+
+    def test_a_legacy_key_that_is_not_text_is_skipped(self):
+        rows = claude._legacy_rows({5: {"utilization": 3}, "five_hour": {"utilization": 4}})  # json gives only text
+        self.assertEqual([(x["label"], x["percent"]) for x in rows], [("5-hour", 4.0)])
+
+    def test_a_model_name_that_is_not_text_is_ignored(self):
+        for model, label in [({"display_name": {"name": "Fable"}, "id": None}, "Weekly model"),
+                             ({"display_name": ["Fable"], "id": None}, "Weekly model"),
+                             ({"display_name": {"name": "Demo"}, "id": "Fable"}, "Weekly Fable")]:
+            with self.subTest(model=model):
+                limits = claude_usage()["rate_limits"]["limits"]
+                limits[2]["scope"] = {"model": model, "surface": ["Demo"]}
+                self.assertEqual(self.read_with(limits=limits)["rows"][2]["label"], label)
+
+    def test_a_surface_whose_percent_of_limit_is_not_a_number_is_left_out(self):
+        good = {"key": "claude_code", "display_name": "Claude Code", "percent_of_limit": 50}
+        bad = [{"key": "chat", "display_name": "Chats", "percent_of_limit": x}
+               for x in ({"demo": "x" * 40}, ["y" * 40], "33", True, float("nan"))]
+        r = self.read_with(seven_day_breakdown={"rows": [good] + bad})
+        self.assertEqual(r["details"], ["This week by surface (% of limit): Claude Code 50%",
+                                        "Fable share: 50% of the weekly limit, 40% used"])
+
+    def test_a_surface_name_that_is_not_text_is_not_shown(self):
+        rows = [{"key": "chat", "display_name": {"demo": "x"}, "percent_of_limit": 10},
+                {"key": ["demo"], "display_name": ["demo"], "percent_of_limit": 5}]
+        r = self.read_with(seven_day_breakdown={"rows": rows})
+        self.assertEqual(r["details"][0], "This week by surface (% of limit): chat 10%, ? 5%")
+
+    def test_a_share_whose_allowance_is_not_a_number_is_skipped(self):
+        bad = [{"limit_index": 2, "used_percent_of_weekly": 40, "allowance_percent_of_weekly": x}
+               for x in ({"demo": 1}, [50], "50", True, float("nan"))]
+        r = self.read_with(weekly_scoped_shares=bad + claude_usage()["rate_limits"]["weekly_scoped_shares"])
+        self.assertEqual(r["details"][1:], ["Fable share: 50% of the weekly limit, 40% used"])
+
+    def test_a_used_share_that_is_not_a_number_shows_as_a_question_mark(self):
+        shares = [{"limit_index": 2, "allowance_percent_of_weekly": 50}]  # none at all
+        shares += [dict(shares[0], used_percent_of_weekly=x) for x in ({"demo": 1}, ["40"], "40", True, None)]
+        r = self.read_with(weekly_scoped_shares=shares)
+        self.assertEqual(r["details"][1:], ["Fable share: 50% of the weekly limit, ?% used"] * 6)
+
+    def test_a_percentage_that_is_a_float_prints_compactly(self):
+        rows = [{"display_name": "Claude Code", "percent_of_limit": 50.0},
+                {"display_name": "Chats", "percent_of_limit": 100 / 3}]
+        r = self.read_with(seven_day_breakdown={"rows": rows}, weekly_scoped_shares=[
+            {"limit_index": 2, "used_percent_of_weekly": 12.5, "allowance_percent_of_weekly": 200 / 3}])
+        self.assertEqual(r["details"], ["This week by surface (% of limit): Claude Code 50%, Chats 33.3333%",
+                                        "Fable share: 66.6667% of the weekly limit, 12.5% used"])
+
+    def test_only_the_first_12_limits_are_looked_at(self):
+        answer = claude_usage()
+        answer["rate_limits"]["limits"] = [{"kind": "weekly_scoped", "percent": 1,
+                                            "scope": {"model": {"display_name": f"M{i}"}}} for i in range(5000)]
+        r = self.read_answer(answer)
+        self.assertEqual([x["label"] for x in r["rows"]], [f"Weekly M{i}" for i in range(12)])
+
+    def test_only_the_first_12_legacy_limits_become_rows(self):
+        answer = claude_usage()
+        del answer["rate_limits"]["limits"]
+        answer["rate_limits"].update((f"seven_day_m{i}", {"utilization": 1}) for i in range(5000))
+        r = self.read_answer(answer)
+        self.assertEqual([x["label"] for x in r["rows"]], ["5-hour", "Weekly"] + [f"Weekly m{i}" for i in range(10)])
+
+    def test_only_the_first_12_surfaces_and_shares_are_listed(self):
+        answer = claude_usage()
+        answer["rate_limits"]["seven_day_breakdown"]["rows"] = [{"key": f"s{i}", "percent_of_limit": 1}
+                                                                for i in range(5000)]
+        answer["rate_limits"]["weekly_scoped_shares"] = [{"limit_index": 2, "used_percent_of_weekly": 1,
+                                                          "allowance_percent_of_weekly": 2}] * 5000
+        surfaces, *share_lines = self.read_answer(answer)["details"]
+        self.assertEqual(surfaces, "This week by surface (% of limit): " + ", ".join(f"s{i} 1%" for i in range(12)))
+        self.assertEqual(share_lines, ["Fable share: 2% of the weekly limit, 1% used"] * 12)
+
+    def test_names_and_kinds_from_the_answer_add_no_menu_line_or_action(self):
+        evil = "|\n--\"' | bash=/bin/sh"
+        answer = claude_usage()
+        answer["rate_limits"].update(
+            limits=[{"kind": evil, "percent": 10},
+                    {"kind": "weekly_scoped", "percent": 20, "scope": {"model": {"display_name": evil}}}],
+            seven_day_breakdown={"rows": [{"display_name": evil, "percent_of_limit": 5},
+                                          {"key": evil, "percent_of_limit": 6}]},
+            weekly_scoped_shares=[{"limit_index": 1, "used_percent_of_weekly": 1, "allowance_percent_of_weekly": 2}])
+        older = json.loads(json.dumps(answer))
+        del older["rate_limits"]["limits"]
+        older["rate_limits"][evil] = {"utilization": 7}
+        for shape, a in (("current", answer), ("older", older)):
+            with self.subTest(shape):
+                r = render.normalize(self.read(control_response(a)))
+                lines = menu_lines(render.menu([("claude", r)], NOW))
+                for line in lines:
+                    self.assertLessEqual(line.count(" | "), 1, line)
+                    self.assertNotIn("bash", swiftbar_params(line), line)
+                self.assertTrue(any("bash=/bin" in x.split(" | ")[0] for x in lines))  # shown, as text
+
+
+class GeminiAgy(unittest.TestCase):
+    """The second Gemini source: `agy -p "/usage" --output-format json`, used when Antigravity's local server is not
+    running or does not answer. No test runs agy: gemini.run and gemini.find_tool are guarded and faked here."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.cache = os.path.join(self.tmp.name, "cache")
+        self.agy = os.path.join(self.tmp.name, "bin", "agy")
+        os.makedirs(os.path.dirname(self.agy))
+        with open(self.agy, "w") as f:
+            f.write("not run")
+        self.calls = []
+
+    def fake_run(self, version="1.5.18\n", answer=None, code=0, raw=None, fail=None, during=None):
+        """agy: prints `version` for --version; for /usage calls `during`, then raises `fail` if given, else prints
+        `raw` or the JSON of `answer` (a good answer by default) with exit code `code`."""
+        def run(argv, timeout, cwd=None):
+            self.calls.append((list(argv), timeout, cwd))
+            if argv[1:] == ["--version"]:
+                return 0, version, ""
+            if during:
+                during()
+            if fail is not None:
+                raise fail
+            return code, json.dumps(agy_usage() if answer is None else answer) if raw is None else raw, ""
+        return run
+
+    def read(self, settings=None, **fake):
+        with mock.patch.object(gemini, "find_tool", lambda name: self.agy if name == "agy" else None), \
+                mock.patch.object(gemini, "run", self.fake_run(**fake)):
+            return gemini.read(dict({"cache_dir": self.cache}, **(settings or {})))
+
+    def read_fails(self, **fake):
+        """read() with this fake gives no rows (agy not run, or no usable answer); returns the state file after it."""
+        with self.assertRaises(common.NotConfigured):
+            self.read(**fake)
+        return self.state()
+
+    def state(self):
+        return common.read_json(os.path.join(self.cache, gemini.AGY_OFF_FILE))
+
+    def set_state(self, **state):
+        common.write_private_json(self.cache, gemini.AGY_OFF_FILE, dict({"binary": gemini._agy_identity(self.agy)},
+                                                                      **state))
+
+    def age(self, seconds):
+        """Moves the state file's time `seconds` back, as if that much time had passed since it was written."""
+        state = self.state()
+        common.write_private_json(self.cache, gemini.AGY_OFF_FILE, dict(state, time=state["time"] - seconds))
+
+    def assert_not_run(self, **fake):
+        """read() starts no process at all, not even `agy --version`."""
+        self.calls = []
+        self.read_fails(**fake)
+        self.assertEqual(self.calls, [])
+
+    def test_rows_and_labels_match_the_local_summary(self):
+        r = render.normalize(self.read())
+        self.assertEqual([x["label"] for x in r["rows"]], SUMMARY_LABELS)
+        self.assertEqual([round(x["percent"], 1) for x in r["rows"]], [20.2, 6.2, 0.0, 2.2])
+        self.assertEqual([(x["group"], x["window"]) for x in r["rows"]],
+                         [("gemini", "5h"), ("gemini", "weekly"), ("3p", "5h"), ("3p", "weekly")])
+        self.assertEqual(r["details"], ["Source: Antigravity CLI (agy)"])
+
+    def test_a_window_not_started_has_no_reset_time(self):
+        r = render.normalize(self.read())
+        resets = {x["label"]: x["resets"] for x in r["rows"]}
+        self.assertIsNone(resets["Claude GPT 5-hour"])  # 1970-01-01T00:00:00Z, not "reset time passed"
+        self.assertEqual(resets["Gemini 5-hour"], common.to_epoch("2031-05-26T13:00:00Z"))
+
+    def test_exact_command_no_input_and_a_private_empty_working_folder(self):
+        self.read()
+        (version, t1, cwd1), (usage, t2, cwd2) = self.calls
+        self.assertEqual(version, [self.agy, "--version"])
+        self.assertIsNone(cwd1)
+        self.assertEqual(usage, [self.agy, "-p", "/usage", "--output-format", "json", "--mode", "plan", "--sandbox",
+                                 "--print-timeout", "8s", "--log-file", os.devnull])
+        self.assertNotIn("--dangerously-skip-permissions", usage)
+        self.assertEqual((t1, t2), (gemini.AGY_VERSION_TIMEOUT, gemini.AGY_TIMEOUT))
+        self.assertEqual(cwd2, os.path.join(self.cache, gemini.AGY_WORKSPACE))
+        self.assertEqual(os.listdir(cwd2), [])
+        self.assertEqual(stat.S_IMODE(os.lstat(cwd2).st_mode), 0o700)
+
+    def test_common_run_gives_no_input(self):
+        with mock.patch.object(common.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, "", "")
+            common.run(["/bin/true"], 5, cwd="/tmp")
+        kwargs = run.call_args.kwargs
+        self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
+        self.assertEqual((kwargs["cwd"], kwargs["env"]), ("/tmp", common.ENV))
+
+    def test_an_older_or_unknown_agy_is_never_asked(self):
+        for version in ("1.5.17\n", "1.4.99\n", "0.9.0\n", "agy 1.5.18\n", "", "1.5\n", "x" * 100):
+            self.calls = []
+            with self.subTest(version=version), self.assertRaises(common.NotConfigured):
+                self.read(version=version)
+            self.assertEqual([c[0][1:] for c in self.calls], [["--version"]])  # only the version was asked
+        for version in ("1.5.18", "1.5.19\n", "1.6.0\n", "2.0.0\n"):
+            self.calls = []
+            self.assertEqual(len(self.read(version=version)["rows"]), 4)
+
+    def test_a_model_turn_turns_agy_off_until_the_binary_changes(self):
+        turn = agy_usage(num_turns=1, command=None, response="Here is your usage ...")
+        for answer in (turn, agy_usage(usage={"input_tokens": 12, "output_tokens": 0}), agy_usage(command=None),
+                       agy_usage(command={"name": "something-else", "data": {}})):
+            shutil.rmtree(self.cache, ignore_errors=True)
+            with self.subTest(answer=answer), self.assertRaises(common.NotConfigured):
+                self.read(answer=answer)
+            self.assertEqual(sorted(self.state()), ["binary", "time"])  # off for good: no failure count, no pause
+            self.calls = []
+            with self.assertRaises(common.NotConfigured):
+                self.read()  # a good answer would be there now, but agy is not run again
+            self.assertEqual(self.calls, [])
+        with open(self.agy, "a") as f:
+            f.write(" changed")  # an updated agy (other size) is tried again
+        self.assertEqual(len(self.read()["rows"]), 4)
+
+    def test_answers_that_are_not_the_commands_own_give_no_rows(self):
+        for answer in (agy_usage(status="ERROR"), agy_usage(num_turns=None), {"status": "SUCCESS"}, [], "text",
+                       agy_usage(groups=[]), agy_usage(groups="x"), agy_usage(groups=[{"name": "G", "buckets": 7}])):
+            shutil.rmtree(self.cache, ignore_errors=True)
+            with self.subTest(answer=answer), self.assertRaises(common.NotConfigured):
+                self.read(answer=answer)
+        shutil.rmtree(self.cache, ignore_errors=True)
+        self.calls = []
+        with self.assertRaises(common.NotConfigured):
+            self.read(code=1)  # a failed run, even with a good-looking answer
+        self.assertEqual(len(self.calls), 2)
+
+    def test_text_that_is_not_json_or_too_long_is_ignored(self):
+        for out in ("not json", "{" * 100000, json.dumps(agy_usage()) + " " * gemini.AGY_MAX_OUTPUT):
+            shutil.rmtree(self.cache, ignore_errors=True)  # the pause of the one before would keep agy from running
+
+            def run(argv, timeout, cwd=None, out=out):
+                return 0, "1.5.18" if argv[1:] == ["--version"] else out, ""
+            with self.subTest(out=out[:20]), \
+                    mock.patch.object(gemini, "find_tool", lambda name: self.agy), \
+                    mock.patch.object(gemini, "run", run), \
+                    self.assertRaises(common.NotConfigured):
+                gemini.read({"cache_dir": self.cache})
+
+    def test_turned_off_in_settings_or_without_a_cache_folder(self):
+        with self.assertRaises(common.NotConfigured):
+            self.read({"agy": False})
+        with self.assertRaises(common.NotConfigured):
+            gemini.read({})  # no cache folder: no working folder for agy, so agy is not looked for
+        self.assertEqual(self.calls, [])
+
+    def test_the_local_server_comes_first_and_agy_follows_when_it_fails(self):
+        with mock.patch.object(gemini, "hub", return_value=(1234, "demo-csrf-token")), \
+                mock.patch.object(gemini, "localhost_json",
+                                  lambda port, path, *a, **k: gemini_summary() if path == gemini.SUMMARY_PATH
+                                  else gemini_status()):
+            r = self.read()
+        self.assertEqual(r["details"], ["Plan: Example Plan", "Source: Antigravity"])
+        self.assertEqual(self.calls, [])
+
+        def fail(*args, **kwargs):
+            raise ConnectionRefusedError("no server")
+
+        with mock.patch.object(gemini, "hub", return_value=(1234, "demo-csrf-token")), \
+                mock.patch.object(gemini, "localhost_json", fail):
+            r = self.read()
+        self.assertEqual(r["details"], ["Source: Antigravity CLI (agy)"])
+
+    def test_agy_is_skipped_when_it_could_not_finish_in_time(self):
+        with self.assertRaises(common.NotConfigured):
+            self.read({"timeout_seconds": 10})  # 9.5 s left: less than the version check plus the /usage run
+        self.assertEqual(self.calls, [])
+        self.assertEqual(len(self.read({"timeout_seconds": 15})["rows"]), 4)
+
+    def test_local_requests_stay_within_the_providers_time(self):
+        seen = []
+
+        def slow(port, path, headers, body, timeout=8):
+            seen.append(timeout)
+            raise TimeoutError("slow")
+
+        with mock.patch.object(gemini, "hub", return_value=(1234, "demo-csrf-token")), \
+                mock.patch.object(gemini, "localhost_json", slow), \
+                mock.patch.object(gemini.time, "monotonic", side_effect=[100.0, 100.0, 105.0, 105.0, 105.0, 105.0]):
+            with self.assertRaisesRegex(common.Unavailable, "Antigravity did not answer"):
+                self.read({"timeout_seconds": 8})
+        self.assertEqual(seen, [5, 2.5])  # the summary's 5 s, then only what is left of 7.5 s for GetUserStatus
+
+    def test_a_symlinked_working_folder_is_refused(self):
+        os.makedirs(self.cache)
+        os.symlink(self.tmp.name, os.path.join(self.cache, gemini.AGY_WORKSPACE))
+        with self.assertRaises(common.NotConfigured):
+            self.read()
+        self.assertEqual([c[0][1:] for c in self.calls], [["--version"]])
+        self.assertIsNone(self.state())  # nothing recorded for a run that never started
+
+    def test_a_file_in_the_working_folder_keeps_agy_from_starting(self):
+        workspace = os.path.join(self.cache, gemini.AGY_WORKSPACE)
+        os.makedirs(workspace)
+        with open(os.path.join(workspace, "GEMINI.md"), "w") as f:
+            f.write("demo")
+        state = self.read_fails()
+        self.assertEqual([c[0][1:] for c in self.calls], [["--version"]])
+        self.assertIsNone(state)  # no gemini-agy-off.json: the run never started
+        self.assertEqual(os.listdir(workspace), ["GEMINI.md"])
+
+    def test_a_timeout_pauses_agy_and_the_next_read_starts_no_process(self):
+        state = self.read_fails(fail=subprocess.TimeoutExpired(["agy"], gemini.AGY_TIMEOUT))
+        self.assertEqual((state["binary"], state["failures"]), (gemini._agy_identity(self.agy), 1))
+        self.assertLess(abs(state["time"] - time.time()), 60)
+        self.assert_not_run()  # a good answer would be there now, but the pause is not over
+
+    def test_runs_without_the_commands_own_answer_pause_agy_without_turning_it_off(self):
+        error = agy_usage(status="ERROR", command=None, response="Example error text.")  # no turn, no tokens
+        for name, fake in [("not JSON", dict(raw="not json")),
+                           ("too long", dict(raw=json.dumps(agy_usage()) + " " * gemini.AGY_MAX_OUTPUT)),
+                           ("a JSON list", dict(answer=[])), ("ERROR status", dict(answer=agy_usage(status="ERROR"))),
+                           ("error answer", dict(answer=error)), ("exit code 1", dict(code=1))]:
+            shutil.rmtree(self.cache, ignore_errors=True)
+            with self.subTest(name):
+                self.assertEqual(self.read_fails(**fake)["failures"], 1)  # a pause, not the permanent shape
+                self.assert_not_run()
+
+    def test_the_pause_with_one_failure_more_is_on_disk_before_agy_starts(self):
+        self.set_state(time=time.time() - 2 * 3600, failures=2)  # an hour-long pause, over
+        seen = []
+        self.assertEqual(len(self.read(during=lambda: seen.append(self.state()))["rows"]), 4)
+        self.assertEqual([s["failures"] for s in seen], [3])
+
+    def test_the_pause_stays_when_the_plugin_stops_while_agy_runs(self):
+        with self.assertRaises(KeyboardInterrupt):  # read() does not catch it: the plugin process ends here
+            self.read(fail=KeyboardInterrupt())
+        self.assertEqual(self.state()["failures"], 1)
+
+    def test_agy_is_not_started_when_the_pause_cannot_be_written(self):
+        def refuse(*args, **kwargs):
+            raise OSError("cache folder not writable")
+
+        with mock.patch.object(gemini, "write_private_json", refuse):
+            self.read_fails()
+        self.assertEqual([c[0][1:] for c in self.calls], [["--version"]])
+
+    def test_agy_runs_again_once_the_pause_is_over(self):
+        self.read_fails(code=1)
+        self.age(14 * 60)
+        self.assert_not_run()
+        self.age(2 * 60)  # 16 minutes after the failed run
+        self.assertEqual(len(self.read()["rows"]), 4)
+
+    def test_a_second_failure_in_a_row_pauses_agy_for_an_hour(self):
+        self.read_fails(code=1)
+        self.age(16 * 60)
+        self.assertEqual(self.read_fails(code=1)["failures"], 2)
+        self.age(16 * 60)
+        self.assert_not_run()
+        self.age(43 * 60)  # 59 minutes after the second failed run
+        self.assert_not_run()
+        self.age(2 * 60)
+        self.assertEqual(len(self.read()["rows"]), 4)
+
+    def test_the_pause_grows_with_each_failure_in_a_row_up_to_a_day(self):
+        for failures, pause in [(1, 900), (2, 3600), (3, 6 * 3600), (4, 24 * 3600), (5, 24 * 3600), (6, 24 * 3600)]:
+            with self.subTest(failures=failures):
+                self.assertEqual(self.read_fails(code=1)["failures"], failures)
+                self.age(pause - 60)
+                self.assert_not_run()
+                self.age(120)  # a minute after the pause: the next run starts (and fails again)
+        self.set_state(time=time.time() - 24 * 3600 - 60, failures=1000)
+        self.assertEqual(self.read_fails(code=1)["failures"], 1001)
+
+    def test_a_pause_dated_in_the_future_lasts_no_longer_than_its_length(self):
+        self.set_state(time=time.time() + 10 * 60, failures=1)  # the clock was set back since it was written
+        self.assert_not_run()
+        self.set_state(time=time.time() + 20 * 60, failures=1)
+        self.assertEqual(len(self.read()["rows"]), 4)
+
+    def test_a_clean_answer_ends_the_pause_and_the_count_starts_again(self):
+        self.set_state(time=time.time() - 7 * 3600, failures=3)  # a six-hour pause, over
+        self.assertEqual(len(self.read()["rows"]), 4)
+        self.assertIsNone(self.state())
+        self.assertEqual(self.read_fails(code=1)["failures"], 1)
+
+    def test_a_model_turn_keeps_agy_off_after_any_pause_would_be_over(self):
+        self.read_fails(answer=agy_usage(num_turns=1, command=None, response="Here is your usage ..."))
+        self.age(30 * 86400)
+        self.assert_not_run()
+
+    def test_a_token_count_nested_inside_usage_is_a_model_turn(self):
+        for usage in ({"tokens": {"input": 5}}, {"by_model": [{"input_tokens": 0}, {"output_tokens": 0.5}]}):
+            shutil.rmtree(self.cache, ignore_errors=True)
+            with self.subTest(usage=usage):
+                self.assertEqual(sorted(self.read_fails(answer=agy_usage(usage=usage))), ["binary", "time"])
+
+    def test_num_turns_false_is_not_zero_turns(self):
+        self.assertIsNone(gemini.agy_summary(agy_usage(num_turns=False)))
+        self.assertIsNotNone(gemini.agy_summary(agy_usage(num_turns=0)))
+        self.assertEqual(self.read_fails(answer=agy_usage(num_turns=False))["failures"], 1)
+
+    def test_a_changed_binary_ignores_the_pause_of_the_old_one(self):
+        self.set_state(time=time.time(), failures=3)
+        with open(self.agy, "a") as f:
+            f.write(" changed")  # an updated agy (other size)
+        state = self.read_fails(code=1)
+        self.assertEqual((state["binary"], state["failures"]), (gemini._agy_identity(self.agy), 1))
+
+    def test_a_state_file_that_is_not_one_for_this_binary_is_ignored(self):
+        for content in ("[1, 2]", "not json", "", json.dumps({"time": time.time(), "failures": 2})):
+            os.makedirs(self.cache, exist_ok=True)
+            with open(os.path.join(self.cache, gemini.AGY_OFF_FILE), "w") as f:
+                f.write(content)
+            with self.subTest(content=content):
+                self.assertEqual(self.read_fails(code=1)["failures"], 1)
+
+    def test_a_malformed_state_file_for_this_binary_keeps_agy_off(self):
+        old = time.time() - 30 * 86400  # any pause would be over
+        for state in (dict(time=old, failures="x"), dict(time=old, failures=True), dict(time=old, failures=0),
+                      dict(time=old, failures=2.0), dict(time=old, failures=None), dict(time="y", failures=1),
+                      dict(failures=1), dict(time=float("nan"), failures=1), dict(time=float("inf"), failures=1),
+                      dict(time=True, failures=1)):
+            with self.subTest(state=state):
+                self.set_state(**state)
+                self.assert_not_run()
+
+    def test_a_successful_read_leaves_no_state_file(self):
+        self.assertEqual(len(self.read()["rows"]), 4)
+        self.assertFalse(os.path.exists(os.path.join(self.cache, gemini.AGY_OFF_FILE)))
 
 
 class WindowFields(unittest.TestCase):
@@ -1898,6 +2563,14 @@ class RingSpecs(unittest.TestCase):
         return ring.specs(ring_results() if results is None else results,
                           ring.groups(None) if chosen is None else chosen, NOW)
 
+    def test_a_failed_read_marks_the_ring_stale_and_keeps_its_old_values(self):
+        """main keeps the last values with status "unknown" when this run's read failed (or timed out)."""
+        results = [(k, dict(r, status="unknown", time=NOW - 3600) if k == "gemini" else r) for k, r in ring_results()]
+        by_key = {x["key"]: x for x in self.specs(results)}
+        self.assertEqual({k: x["stale"] for k, x in by_key.items()},
+                         {"claude": False, "codex": False, "gemini": True, "copilot": False})
+        self.assertEqual((by_key["gemini"]["right"], by_key["gemini"]["left"]), (12.0, 94.0))
+
     def test_claude_and_codex_arcs_come_from_their_windows(self):
         by_key = {x["key"]: x for x in self.specs()}
         self.assertEqual((by_key["claude"]["right"], by_key["claude"]["left"]), (31.0, 57.0))  # not Weekly Opus 88
@@ -1964,6 +2637,16 @@ class RingDrawing(unittest.TestCase):
         self.assertEqual(ring.inputs((False, None), [dict(self.specs[0], right=None, left=150.0)]),
                          {"gauge": [False, render.icon(None), "–", "n"],
                           "rings": [["2", "Cl", None, None, "", "n", "100", "r"]]})
+
+    def test_a_stale_ring_draws_its_old_values_faded(self):
+        """Old values (the last read failed) get the level "s" instead of their colour; a missing one stays empty."""
+        stale = [dict(self.specs[0], stale=True), dict(self.specs[2], stale=True, right=None)]
+        values = ring.inputs((True, 94.0), stale)
+        self.assertEqual([x[4:] for x in values["rings"]], [["31", "s", "57", "s"], ["", "n", "94", "s"]])
+        self.assertEqual(ring.arguments(values)[-8:], ["2", "Ge", "", "", "", "n", "94", "s"])
+        self.assertIn("level === 's' ? rgb(fg, STALE_ALPHA)", ring.SCRIPT)
+        with self.assertRaises(ValueError):  # the gauge has no faded level
+            ring.arguments(dict(values, gauge=[True, render.icon(94.0), "94%", "s"]))
 
     def test_script_is_fixed_and_values_are_arguments(self):
         argv = ring.arguments(ring.inputs((True, 94.0), self.specs))
@@ -2492,6 +3175,17 @@ class RingMenu(unittest.TestCase):
         tooltip = swiftbar_params(menu_lines(render.menu(self.results, NOW, rings=specs, strip=self.PAIR))[0])
         self.assertIn("Claude 5-hour 31%, weekly – ·", tooltip["tooltip"])
         self.assertIn("Gemini (Claude GPT) 5-hour 3%, weekly 1%", tooltip["tooltip"])
+
+    def test_tooltip_says_when_a_faded_rings_values_were_read(self):
+        read_at = NOW - 3600
+        results = [(k, dict(r, status="unknown", time=read_at) if k in ("codex", "copilot") else r)
+                   for k, r in self.results]
+        specs = ring.specs(results, ring.groups(None), NOW)
+        tooltip = swiftbar_params(menu_lines(render.menu(results, NOW, rings=specs, strip=self.PAIR))[0])["tooltip"]
+        when = render.clock(read_at)
+        self.assertIn(f"Codex 5-hour 82%, weekly 40% (last read {when}) ·", tooltip)
+        self.assertIn(f"Copilot 26% (last read {when})", tooltip)
+        self.assertIn("Claude 5-hour 31%, weekly 57% ·", tooltip)  # read now: no time
 
     def test_anything_but_base64_falls_back_to_the_text_title(self):
         for strip in (("QUJD!", "RUZH"), ("QUJD", None), ("QU JD", "RUZH"), ("QUJD,RUZH", "RUZH"), "QUJD",
@@ -3354,13 +4048,15 @@ class ProviderGuard(unittest.TestCase):
 
     def test_the_real_call_still_cannot_reach_a_provider(self):
         # What the real main.call runs (each provider's read) stops at the provider modules' own guards.
-        for provider, settings, where in [(claude, {}, "claude.run"), (codex, {}, "codex.find_tool"),
+        for provider, settings, where in [(claude, {}, "claude.find_tool"), (codex, {}, "codex.find_tool"),
                                           (copilot, {}, "copilot.find_tool"),
                                           (foundry, {"resource_group": "rg"}, "foundry.find_tool")]:
             with self.assertRaisesRegex(RealProviderRead, where):
                 provider.read(settings)
         with self.assertRaises(common.NotConfigured):
-            gemini.read({})  # no hub file and no Gemini CLI sign-in in the empty guard folder: nothing real is read
+            gemini.read({})  # no hub file in the empty guard folder and no cache folder for agy: nothing real is read
+        with tempfile.TemporaryDirectory() as d, self.assertRaisesRegex(RealProviderRead, "gemini.find_tool"):
+            gemini.read({"cache_dir": d})  # with a cache folder, as main passes one, agy is looked for: guarded
         self.assertTrue(gemini.HUB.startswith(_GUARD_HOME.name))
         self.assertTrue(codex.SESSIONS.startswith(_GUARD_HOME.name))
         m = load_main()
@@ -4559,6 +5255,7 @@ class RingOnScreen(unittest.TestCase):
     def test_real_drawing(self):
         specs = ring.specs(ring_results(), ring.groups(None), NOW)
         specs.append(dict(specs[0], key="copilot", right=None, left=None, single=True))
+        specs[1] = dict(specs[1], stale=True)  # faded arcs and mark
         values = ring.inputs((True, 94.0), specs)
         with mock.patch.object(ring, "run", common.run):  # the suite-wide guard is lifted here only
             start = time.monotonic()

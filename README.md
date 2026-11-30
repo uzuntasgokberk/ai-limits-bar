@@ -26,15 +26,15 @@ A provider that isn't set up on your Mac is hidden automatically, and so are lim
 
 | Provider | Shows | Reads from |
 |---|---|---|
-| **Claude** | 5-hour, weekly and model-specific weekly limits (e.g. *Weekly Opus*), this week's usage by surface | Claude Code's sign-in (macOS Keychain), the endpoint behind Claude Code's `/usage` |
+| **Claude** | 5-hour, weekly and model-specific weekly limits (e.g. *Weekly Opus*), this week's usage by surface | A short-lived `claude`: Claude Code's own structured `/usage` answer (a read-only request, no message to a model); this tool never touches Claude credentials |
 | **Codex (GPT)** | 5-hour and weekly limits, plan | A short-lived `codex app-server` (Codex's own interface); this tool never touches Codex credentials |
-| **Gemini** | 5-hour and weekly limits of each quota group (*Gemini 5-hour*, *Gemini Weekly*, *Claude GPT 5-hour*, *Claude GPT Weekly*), reset time, plan. Without the quota summary: model quotas (models sharing one pool are one line) | The running Antigravity (`agy`) language server on `127.0.0.1`; Gemini CLI as a fallback (model quotas only) |
+| **Gemini** | 5-hour and weekly limits of each quota group (*Gemini 5-hour*, *Gemini Weekly*, *Claude GPT 5-hour*, *Claude GPT Weekly*), reset time, plan. Without the quota summary: model quotas (models sharing one pool are one line) | The running Antigravity app's language server on `127.0.0.1`; while the app is closed, a short-lived `agy -p "/usage"` (Antigravity's CLI, its own sign-in); this tool never touches Google credentials |
 | **GitHub Copilot** | Monthly AI-credit (or premium-request) budget, used / total, reset date | `gh api copilot_internal/user` (the GitHub CLI owns the token) |
 | **Microsoft Foundry** | Spend today, this week, this month and all time. Details: every model and invoice item for the same four periods | Azure CLI: Azure Monitor metrics (tokens and Azure's estimated cost) and Cost Management. Off by default |
 
-**Gemini limits.** The quota groups and their windows are the ones on Antigravity's Usage screen: Gemini models, and Claude and GPT models, each with a 5-hour and a weekly limit. They come from Antigravity's local server, which gets them from Google itself; the plugin only asks that server. A limit the server lists without a value is not shown as a bar; Details says *no value reported* for it. An account or Antigravity version without this quota summary shows the per-model lines as before, and so does the Gemini CLI fallback, which has no windows. This was verified on one Google AI Pro account with untouched and partly used limits; a window that has not started yet (no usage in it) has no reset time, so none is shown. An exhausted limit, and accounts without the quota summary, are not confirmed yet.
+**Gemini limits.** The quota groups and their windows are the ones on Antigravity's Usage screen: Gemini models, and Claude and GPT models, each with a 5-hour and a weekly limit. They come from Antigravity's local server, which gets them from Google itself; the plugin only asks that server. While the Antigravity app is closed, the plugin asks Antigravity's CLI instead: `agy -p "/usage" --output-format json`, the read-only `/usage` command that agy answers itself, without a model or tokens, with its own Google sign-in (like Codex's app-server). It needs agy 1.5.18 or later and a signed-in agy; an older agy is not run, and if an agy ever answered with a model turn instead, it is not run again until it is updated. After a run without a usable answer (a timeout, an error, text that is not its answer), agy is paused: 15 minutes, then an hour, six hours, then a day at a time, until it answers again. To turn this off, add `"agy": false` to the Gemini entry of `config.json`. A limit the server lists without a value is not shown as a bar; Details says *no value reported* for it. An account or Antigravity version without this quota summary shows the per-model lines as before. This was verified on one Google AI Pro account with untouched and partly used limits; a window that has not started yet (no usage in it) has no reset time, so none is shown. An exhausted limit, and accounts without the quota summary, are not confirmed yet.
 
-**Read-only.** This tool never changes anything in your accounts. For example, it can't use a limit reset: Codex messages are restricted to an allow-list of two read-only requests and one notification, and Claude's reset endpoint is never called. Do that in the official app or website. The only thing it ever changes is its own settings file, `config.json`, when you turn a provider on or off, choose what the menu bar shows or set Foundry prices.
+**Read-only.** This tool never changes anything in your accounts. For example, it can't use a limit reset: Codex messages are restricted to an allow-list of two read-only requests and one notification, and Claude Code gets one fixed read-only request. Do that in the official app or website. The only thing it ever changes is its own settings file, `config.json`, when you turn a provider on or off, choose what the menu bar shows or set Foundry prices.
 
 ## Menu bar rings
 
@@ -42,6 +42,7 @@ After the gauge and percentage, each provider that has a section in the menu get
 
 - **Right arc: the 5-hour limit. Left arc: the weekly limit.** Each arc is a dim track with the used part bright, growing from the gap at the bottom towards the top; it turns orange from 75% and red from 90%, like the rest of the menu. GitHub Copilot has one limit, so its ring is one arc, with a single gap at the top, filling clockwise from the gap. Gemini's ring follows one quota group: *Gemini models* (the default) or *Claude and GPT models*, chosen in **Providers…**. Both groups stay listed in the menu.
 - **No current value** (not read yet, the reset time passed, or Gemini's per-model lines, which have no windows): the ring shows only its track, and its middle is dimmed.
+- **Old values** (this refresh couldn't read the provider, so the menu shows the last values with a note such as *Couldn't read · last read 11:47*): the ring still shows them, but faded, arcs and middle alike, and the tooltip adds *(last read* and the time*)*. It is bright again after the next successful read.
 - **The middle** shows the provider's initials, *Cl*, *Cx*, *Ge* or *Cp*, or your own logo file for it (see below), as large as the design sets it in the ring. The project itself includes no logos. Product names and marks belong to their owners, and the project is not affiliated with or endorsed by those companies.
 - **Your own logo files** are shown in place of the initials: put them in `~/Library/Application Support/ai-limits-bar/logos/`, named after the provider: `claude`, `codex`, `gemini` or `copilot`, with `.svg`, `.pdf` or `.png` (for example `claude.svg`). `codex-light.svg` or `codex-dark.svg` is used only on a light or a dark menu bar. The folder and the file must be yours and not writable by others, the file a regular file (not a link) of at most 512 KB, and a `.png` file must really be a PNG image of at most 2048 x 2048 pixels (another image format under that name is ignored); a file that fails a check is ignored, and without a usable file the initials are drawn. If an `.svg` file is not shown (support depends on the macOS version), use `.pdf` or `.png`. **Such files are your responsibility under each company's own terms**: several companies allow their logos only with their permission.
 - **Light and dark menu bars:** the strip is drawn twice, for a light and for a dark menu bar, and SwiftBar shows the one that matches your menu bar; it switches by itself when the system appearance changes.
@@ -50,7 +51,7 @@ After the gauge and percentage, each provider that has a section in the menu get
 
 ## Requirements
 
-- **macOS only.** It does not run on Windows or Linux: it is a SwiftBar plugin (SwiftBar is a macOS app), the Claude sign-in is read from the macOS Keychain, and the **Providers…** and **Foundry prices…** windows are native macOS panels.
+- **macOS only.** It does not run on Windows or Linux: it is a SwiftBar plugin (SwiftBar is a macOS app), and the **Providers…** and **Foundry prices…** windows are native macOS panels.
 - [SwiftBar](https://github.com/swiftbar/SwiftBar) (free, open source).
 - Python 3.9 or newer, at `/opt/homebrew/bin/python3`, `/usr/local/bin/python3` or `/usr/bin/python3`. The Xcode Command Line Tools provide the last one (see [Install](#install)); Homebrew's Python works too.
 
@@ -58,13 +59,13 @@ Then, for each provider you want to see, install its tool and sign in. Only the 
 
 | Provider | Install | Sign in |
 |---|---|---|
-| **Claude** | [Claude Code](https://docs.anthropic.com/claude-code): `brew install --cask claude-code`, or the installer in its docs | Run `claude`, then `/login` with a Claude subscription (Pro, Max or Team). An API key has no subscription limits to show. The plugin reads the "Claude Code-credentials" Keychain item, so `claude` can be installed anywhere. |
+| **Claude** | [Claude Code](https://docs.anthropic.com/claude-code): `brew install --cask claude-code`, or the installer in its docs | Run `claude`, then `/login` with a Claude subscription (Pro, Max or Team). An API key has no subscription limits to show. The plugin runs `claude` from `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin` or `/usr/bin`, and asks it for the usage numbers. |
 | **Codex (GPT)** | [Codex CLI](https://github.com/openai/codex): `brew install --cask codex` | `codex login` with ChatGPT |
-| **Gemini** | [Antigravity](https://antigravity.google/): `brew install --cask antigravity`; fallback: Gemini CLI, `brew install gemini-cli` | Sign in to Antigravity with Google and keep it running; for the fallback, run `gemini` once and sign in with Google |
+| **Gemini** | [Antigravity](https://antigravity.google/): `brew install --cask antigravity` | Sign in to Antigravity with Google. To read limits while the app is closed, also sign in to its CLI once (run `agy`) |
 | **GitHub Copilot** | [GitHub CLI](https://cli.github.com/): `brew install gh` | `gh auth login`; the account needs a Copilot plan |
 | **Microsoft Foundry** | [Azure CLI](https://learn.microsoft.com/cli/azure/): `brew install azure-cli` | `az login`, then set `resource_group` in `config.json` (see [Settings](#settings)) |
 
-SwiftBar doesn't use your shell's `PATH`, so `codex`, `gh` and `az` are looked up in `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`, `/usr/bin` and `/bin`. A tool installed somewhere else (for example through nvm) shows as *not set up on this Mac*. Install it with Homebrew, or link it into `~/.local/bin` (`mkdir -p ~/.local/bin && ln -s "$(command -v gh)" ~/.local/bin/gh`); a Node-based tool such as `codex` also needs `node` in one of those folders.
+SwiftBar doesn't use your shell's `PATH`, so `claude`, `codex`, `agy`, `gh` and `az` are looked up in `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`, `/usr/bin` and `/bin`. A tool installed somewhere else (for example through nvm) shows as *not set up on this Mac*. Install it with Homebrew, or link it into `~/.local/bin` (`mkdir -p ~/.local/bin && ln -s "$(command -v gh)" ~/.local/bin/gh`); a Node-based tool such as `codex` also needs `node` in one of those folders.
 
 ## Install
 
@@ -96,7 +97,6 @@ Before you start: install [Homebrew](https://brew.sh). It also installs the Xcod
 
 3. On the first run, `config.json` is created next to `config.example.json`. Providers that aren't set up on your Mac are hidden; Microsoft Foundry stays off until you set it up (see [Settings](#settings)). If nothing is set up yet, the menu bar shows `–` and the menu says *No supported AI tool found on this Mac*: install and sign in to a provider (see [Requirements](#requirements)), and it appears on the next refresh, or at once with **Refresh now**. To check, open **Providers…**: *· not set up on this Mac* marks any provider that is on but still missing.
 
-4. For Claude, macOS may ask whether the "Claude Code-credentials" Keychain item may be used. Choose *Always Allow*, otherwise the question comes back on every read.
 
 To start SwiftBar at login: SwiftBar menu → Preferences → Launch at login. To update later: `git -C ~/ai-limits-bar pull`. To remove it: delete the link from your plugin folder (or point SwiftBar at another folder), then delete `~/ai-limits-bar` and the cache folder `~/Library/Caches/ai-limits-bar`.
 
@@ -193,7 +193,8 @@ Azure estimates the cost of some models itself; for the others, Foundry spend is
 In short:
 
 - Credentials are never refreshed, stored, logged or printed.
-- Where possible the provider's own tool does the talking (Codex app-server, GitHub CLI, Azure CLI, the Antigravity server).
+- The provider's own tool does the talking (Claude Code, Codex app-server, GitHub CLI, Azure CLI, the Antigravity server and `agy`); this tool reads no account credential itself.
+- Claude Code runs in safe mode, which turns off your own hooks, plugins, MCP servers, skills and `CLAUDE.md`. Admin-managed (policy) settings and the hooks of managed plugins still apply, so where an organization manages Claude Code, such a hook may run on every read; turning Claude off in **Providers…** stops the reads.
 - The menu never shows your email, username, tenant or subscription id. Foundry's *Details* submenu does list the model deployment names you chose in Azure and the invoice meter names; keep it closed on a screen recording if those are private.
 - No log files are written. Besides `config.json` (created on the first run, rewritten when you turn a provider on or off, choose what the menu bar shows, change the gauge or ring settings, or set Foundry prices), the only files are a few small cache files in `~/Library/Caches/ai-limits-bar/` (folder 0700, files 0600). They hold numbers, times and labels (including those Foundry deployment and meter names), and are overwritten on every read. `menu-bar-image.json` holds the last drawn menu bar strip (the two images and a fingerprint of their values). Foundry's monthly invoice, token and estimated-cost totals are kept there as well (`foundry-history.json`), and the names of the deployments without an Azure estimate, for the prices window (`foundry-deployments.json`, no amounts).
 
@@ -220,13 +221,12 @@ The plugin ignores environment variables; these switches are command-line argume
 - Skip a provider for one run: `--skip foundry` (several: `--skip claude,codex`)
 - Use another settings file or cache folder: `--config PATH`, `--cache DIR`. With `--config`, `config.json` is not created.
 - *config.json could not be read: using defaults*: the file is not valid JSON. Fix it with **Open settings**; until then **Providers…** and **Foundry prices…** open no window.
-- *Session expired: open Claude Code once*: Claude Code renews its sign-in when it runs; this tool never does.
+- Claude shows *Couldn't read* on every refresh: the plugin asks Claude Code itself (verified with Claude Code 2.1.330), and an older one may not know safe mode or the usage request. Update it (`claude update`, or `brew upgrade --cask claude-code`). The plugin also refuses to start `claude` while its working folder in the cache folder, `claude-workspace`, is not empty; deleting that folder fixes it. If the Claude section is missing altogether, `claude` is not in `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin` or `/usr/bin`, or it has no Claude subscription sign-in (`claude` → `/login`).
 - *Not signed in: run codex login*: the Codex CLI has no ChatGPT sign-in yet.
-- *Antigravity not running*: start `agy` (or the Antigravity app); the last values stay visible meanwhile.
-- *Antigravity did not answer*: Antigravity is running but its local server gave no usable answer, and the Gemini CLI fallback had nothing either. Restarting Antigravity usually helps.
-- Gemini shows model lines (such as *All models*) instead of *Gemini 5-hour* and *Gemini Weekly*: Antigravity's local server gave no quota summary (an older Antigravity, or an account without one), or Details says *Source: Gemini CLI* (the fallback has no windows).
+- *Antigravity not running*: the Antigravity app is closed and `agy` gave nothing either (not installed, older than 1.5.18, not signed in, paused after a failed run, or turned off with `"agy": false`). Open the app, or run `agy` once and sign in; deleting `gemini-agy-off.json` from the cache folder (`~/Library/Caches/ai-limits-bar/`) lets it run at once. The plugin also refuses to start `agy` while its working folder there, `agy-workspace`, is not empty; deleting that folder fixes it. The last values stay visible meanwhile.
+- *Antigravity did not answer*: Antigravity is running but its local server gave no usable answer, and `agy` had nothing either. Restarting Antigravity usually helps.
+- Gemini shows model lines (such as *All models*) instead of *Gemini 5-hour* and *Gemini Weekly*: Antigravity's local server gave no quota summary (an older Antigravity, or an account without one).
 - *GitHub refused the request*: `gh` got HTTP 403, often a temporary rate limit. The last values stay visible; without any, the section is hidden until the next successful read.
-- If macOS asks whether the "Claude Code-credentials" Keychain item may be used, choose *Always Allow* to let it read your Claude limits.
 
 ## Development
 
